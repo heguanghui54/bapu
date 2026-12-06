@@ -34,3 +34,12 @@ uv run --locked --extra build python scripts/package.py
 ```
 
 macOS 构建产出拖放安装的 DMG，Windows 构建产出解压即用的 ZIP。工程测试与构建可在 GitHub Actions 运行。源码许可为 [Apache-2.0](LICENSE)，依赖和模型各有适用许可。[第三方组件](THIRD_PARTY.md) · [开发实施方案](实施方案.md)
+
+## 同曲模型对照
+
+非商业评估可使用已有的 `yue-transcribe`、SheetSage2 GGUF 和同档位 MERT-v2-FullSong GGUF。将两份 GGUF 放在同一目录，用相同 MP3 生成基础引擎 MIDI、带原音拍位的 JSON，以及 SheetSage2 ABC，逐段核对人声、器乐、和弦、节拍和小节。[上游 CLI](https://github.com/ServeurpersoCom/yue2.cpp#cli-tools-advanced) · [模型条款](THIRD_PARTY.md)
+
+```sh
+uv run --locked python scripts/compare.py --runner /path/to/yue-transcribe \
+  --sheetsage /path/to/SheetSage2-Q8_0.gguf --output ./comparison-run song.mp3
+```

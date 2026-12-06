@@ -16,8 +16,10 @@ jobs:
         include:
           - os: macos-15
             platform: macOS-arm64
+            executable: dist/Bapu.app/Contents/MacOS/Bapu
           - os: windows-2025
             platform: Windows-x64
+            executable: dist/Bapu/Bapu.exe
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -28,6 +30,13 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
       - run: uv run --locked --extra build python scripts/package.py
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/Bapu/models
+            ~/AppData/Local/Bapu/models
+          key: bapu-models-${{ runner.os }}-${{ hashFiles('bapu/models.json') }}
+      - run: uv run --locked --extra build python scripts/smoke_package.py "${{ matrix.executable }}"
       - uses: actions/upload-artifact@v4
         with:
           name: Bapu-${{ matrix.platform }}

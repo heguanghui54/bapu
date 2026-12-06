@@ -27,7 +27,7 @@ class Model:
     license_url: str
 
 
-MODELS = tuple(Model(**entry) for entry in json.loads(files("bapu").joinpath("models.json").read_text()))
+MODELS = tuple(Model(**entry) for entry in json.loads(files("bapu").joinpath("models.json").read_text(encoding="utf-8")))
 
 
 def cache_dir() -> Path:
