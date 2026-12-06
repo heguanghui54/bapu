@@ -9,7 +9,13 @@ description = "Offline MP3 melody transcription and numbered-notation editor"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE", "licenses/GENERALUSER-GS.txt", "licenses/TINY-SOUNDFONT-MIT.txt"]
+license-files = [
+    "LICENSE",
+    "NOTICE",
+    "licenses/GENERALUSER-GS.txt",
+    "licenses/MUSIC-SOURCE-SEPARATION-TRAINING-MIT.txt",
+    "licenses/TINY-SOUNDFONT-MIT.txt",
+]
 dependencies = [
     "beat-this==1.1.0",
     "beartype==0.22.9",
