@@ -2,6 +2,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from io import BytesIO
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -14,7 +15,7 @@ from PySide6.QtWidgets import QApplication
 from bapu.analysis import MODEL_RATE, join_candidate_sustains, join_sustained_notes
 from bapu.audio import (
     AudioError, GUITAR_PROGRAM, RELEASE_SECONDS, add_sample, decode, guitar_strokes, prepare_import, probe, read_segment,
-    render_arrangement, render_melody,
+    render_arrangement, render_melody, score_accompaniment,
 )
 from bapu.harmony import Change, Harmony
 from bapu.guitar import TUNING, tablature_bars
@@ -119,6 +120,50 @@ class MediaTests(unittest.TestCase):
                 self.assertFalse(np.any(out[total - first - len(steps) * frames:]))
             finally:
                 mixer.close()
+
+    def test_vocal_and_score_mix_seek_to_the_same_frame_and_follow_the_output_clock(self):
+        rate = 48000
+        duration = 2.1
+        score = Score(anchors=[0, 0.48, 1.01, 1.50, 2.10], notes=[Note(67, TPQ, 2 * TPQ)])
+        harmony = Harmony([Change(0, "C"), Change(1.01, "D7")], [Change(0, "C")])
+        render = score_accompaniment(score, harmony, duration, guitar="tab", melody=True, program=0)
+        voice = (0.08 * np.sin(2 * np.pi * 173 * np.arange(round(duration * rate)) / rate)).astype(np.float32)
+        first = round(0.714 * rate)
+        rendered = render(0, len(voice), rate)
+        self.assertTrue(np.any(rendered[first:first + StemMixer.OUTPUT_FRAMES]))
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "vocals.flac"
+            sf.write(path, voice, rate, subtype="PCM_24")
+            mixer = StemMixer({"vocals": path}, {"vocals"}, first / rate, accompaniment=render)
+            try:
+                self.assertTrue(mixer.ready.wait(5))
+                self.assertIsNone(mixer.error)
+                out = np.empty((mixer.OUTPUT_FRAMES, 2), dtype=np.float32)
+                mixer.render(out, len(out), SimpleNamespace(outputBufferDacTime=100.2), None)
+                np.testing.assert_allclose(out, voice[first:first + len(out), None] + rendered[first:first + len(out)],
+                                           atol=1e-6)
+                self.assertAlmostEqual(mixer.position, (first + len(out)) / rate)
+                mixer.stream = SimpleNamespace(time=100.207)
+                self.assertAlmostEqual(mixer.audible_position, first / rate + .007)
+                mixer.stream.time = 100.1
+                self.assertAlmostEqual(mixer.audible_position, first / rate)
+            finally:
+                mixer.stream = None
+                mixer.close()
+
+    def test_timed_lyrics_highlight_repeated_words_and_follow_the_saved_offset(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "words.lrc"
+            path.write_text("[00:00.50]<00:00.50>你<00:00.78>你<00:01.20>我\n", encoding="utf-8")
+            lyrics = read_lyrics(path, 3)
+            self.assertEqual(lyrics.lyric_at(.55), ("", "你", "你我", .50))
+            self.assertEqual(lyrics.lyric_at(.86), ("你", "你", "我", .78))
+            shifted = lyrics_from_dict(asdict(replace(lyrics, offset_s=.15)), 3)
+            self.assertEqual(shifted.lyric_at(.60), ("", "", "", None))
+            self.assertEqual(shifted.lyric_at(.94), ("你", "你", "我", .78))
+            self.assertTrue(shifted.word_near(.93, .94))
+            path.write_text("[00:00.50]你你我\n", encoding="utf-8")
+            self.assertEqual(read_lyrics(path, 3).lyric_at(.94), ("你你我", "", "", None))
 
     def test_harmony_labels_and_playhead_share_the_recording_clock(self):
         score = Score(anchors=[0.0, 0.45, 0.94, 1.49, 2.04, 2.66],

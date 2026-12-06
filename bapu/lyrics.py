@@ -35,8 +35,11 @@ class Lyrics:
     word_starts: list[float]
     words: list[Word] = field(default_factory=list)
     fixed_word_starts: list[float] = field(default_factory=list)
+    offset_s: float = 0
 
     def validate(self, duration: float):
+        if not isfinite(self.offset_s) or abs(self.offset_s) > 60:
+            raise ValueError("歌词校准范围为 −60 到 60 秒")
         if not self.lines:
             raise ValueError("歌词文件里没有落在这首歌里的时间轴")
         previous = -1
@@ -58,19 +61,41 @@ class Lyrics:
                 or not set(self.fixed_word_starts) <= {word.start_s for word in self.words}):
             raise ValueError("固定字位必须对应逐字歌词时间轴")
 
-    def text_at(self, seconds: float) -> str:
+    def line_at(self, seconds: float) -> Line | None:
+        seconds -= self.offset_s
         index = bisect_right(self.lines, seconds, key=lambda line: line.start_s) - 1
         if index >= 0 and seconds < self.lines[index].end_s:
-            return self.lines[index].text
-        return ""
+            return self.lines[index]
+        return None
+
+    def text_at(self, seconds: float) -> str:
+        line = self.line_at(seconds)
+        return line.text if line else ""
+
+    def lyric_at(self, seconds: float) -> tuple[str, str, str, float | None]:
+        """Return the displayed line split around the currently sounding word."""
+        line = self.line_at(seconds)
+        if line is None:
+            return "", "", "", None
+        first = bisect_left(self.word_starts, line.start_s)
+        current = bisect_right(self.word_starts, seconds - self.offset_s) - 1
+        if not self.words or current < first or self.word_starts[current] >= line.end_s:
+            return line.text, "", "", None
+        cursor = 0
+        for word in self.words[first:current + 1]:
+            start = line.text.find(word.text, cursor)
+            if start < 0:
+                return line.text, "", "", None
+            cursor = start + len(word.text)
+        return line.text[:start], word.text, line.text[cursor:], word.start_s
 
     def word_near(self, first: float, last: float) -> bool:
-        left, right = sorted((first, last))
+        left, right = sorted((first - self.offset_s, last - self.offset_s))
         index = bisect_left(self.word_starts, left - 0.035)
         return index < len(self.word_starts) and self.word_starts[index] <= right + 0.04
 
     def line_near(self, first: float, last: float) -> bool:
-        left, right = sorted((first, last))
+        left, right = sorted((first - self.offset_s, last - self.offset_s))
         index = bisect_left(self.lines, left - 0.04, key=lambda line: line.start_s)
         return index < len(self.lines) and self.lines[index].start_s <= right + 0.04
 
@@ -154,6 +179,6 @@ def lyrics_from_dict(data: dict, duration: float) -> Lyrics:
             words.extend(Word(time, char) for time, char in zip(starts[first:last], characters))
         if [word.start_s for word in words] != starts:
             words.clear()
-    lyrics = Lyrics(lines, starts, words, list(data.get("fixed_word_starts", [])))
+    lyrics = Lyrics(lines, starts, words, list(data.get("fixed_word_starts", [])), data.get("offset_s", 0))
     lyrics.validate(duration)
     return lyrics

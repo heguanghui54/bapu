@@ -43,25 +43,27 @@ class LyricMark:
     text: str
     on_note: bool
     continues_note: bool = False
+    source_s: float | None = None
 
 
-def lyric_bars(score: Score, lyrics: Lyrics | None) -> dict[int, list[LyricMark]]:
+def lyric_bars(score: Score, lyrics: Lyrics | None, duration: float = float("inf")) -> dict[int, list[LyricMark]]:
     if not lyrics or not lyrics.words or not score.notes:
         return {}
-    words = lyrics.words
+    words = [word for word in lyrics.words if 0 <= word.start_s + lyrics.offset_s < duration]
+    times = [word.start_s + lyrics.offset_s for word in words]
     fixed = set(lyrics.fixed_word_starts)
     source_notes = sorted((note.source_start if note.source_start is not None else score.audio_time(note.start),
                            note.start) for note in score.notes)
-    raw_ticks = [max(0, score.tick_at(word.start_s)) for word in words]
+    raw_ticks = [max(0, score.tick_at(time)) for time in times]
     starts = [time for time, _ in source_notes]
     matches = []
     last_tick = -1
     for index, word in enumerate(words):
-        time = word.start_s
-        if time in fixed:
+        time = times[index]
+        if word.start_s in fixed:
             continue
-        before = max(time - 0.22, (words[index - 1].start_s + time) / 2) if index else time - 0.22
-        after = min(time + 0.22, (time + words[index + 1].start_s) / 2) if index + 1 < len(words) else time + 0.22
+        before = max(time - 0.22, (times[index - 1] + time) / 2) if index else time - 0.22
+        after = min(time + 0.22, (time + times[index + 1]) / 2) if index + 1 < len(words) else time + 0.22
         candidates = source_notes[bisect_left(starts, before):bisect_left(starts, after)]
         match = min((entry for entry in candidates if entry[1] > last_tick),
                     key=lambda entry: abs(entry[0] - time), default=None)
@@ -102,7 +104,7 @@ def lyric_bars(score: Score, lyrics: Lyrics | None) -> dict[int, list[LyricMark]
                     neighbor, linked = matches[0 if insertion == 0 else -1]
                     tick = max(0, tick + linked - raw_ticks[neighbor])
         result.setdefault(int(tick // score.bar_ticks), []).append(
-            LyricMark(tick, word.text, index in by_index, continues_note))
+            LyricMark(tick, word.text, index in by_index, continues_note, word.start_s))
     return result
 
 
@@ -273,7 +275,8 @@ def draw_tablature(painter: QPainter, plucks: list[Pluck], x_at, top: float,
 
 def draw_measure(painter: QPainter, rect: QRectF, score: Score, bar: int, selected=False, show_edits=False, *,
                  harmony: Harmony | None = None, tab: list[Pluck] | None = None,
-                 lyrics: list[LyricMark] | None = None, play_tick: float | None = None) -> None:
+                 lyrics: list[LyricMark] | None = None, play_tick: float | None = None,
+                 active_word: float | None = None) -> None:
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.translate(rect.left(), rect.top())
@@ -392,14 +395,20 @@ def draw_measure(painter: QPainter, rect: QRectF, score: Score, bar: int, select
         text = "".join(label.text for label in labels)
         font_size = min(16, max(8, int(16 * available / max(1, metrics.horizontalAdvance(text)))))
         on_note = all(label.on_note for label in labels)
-        painter.setFont(notation_font(font_size))
         continuation = all(label.continues_note for label in labels)
+        active = active_word is not None and any(label.source_s == active_word for label in labels)
+        if active:
+            text_width = metrics.horizontalAdvance(text) * font_size / 16
+            painter.fillRect(QRectF(x - text_width / 2 - 3, center + 39, text_width + 6, 22), QColor("#d8e5ff"))
+        painter.setFont(notation_font(font_size, QFont.Weight.DemiBold if active else QFont.Weight.Normal))
         painter.setPen(INK if on_note or continuation else MUTED)
         if not on_note:
             if continuation:
                 painter.setPen(QPen(ACCENT, 0.9))
             painter.drawLine(QPointF(x, center + (30 if continuation else 33)), QPointF(x, center + 37))
             painter.setPen(INK if continuation else MUTED)
+        if active:
+            painter.setPen(ACCENT)
         painter.drawText(QRectF(x - 100, center + 39, 200, 22), Qt.AlignmentFlag.AlignCenter, text)
     if play_tick is not None:
         painter.fillRect(QRectF(x_at(play_tick) - 4, height - 8, 8, 3), ACCENT)
@@ -409,7 +418,7 @@ def draw_measure(painter: QPainter, rect: QRectF, score: Score, bar: int, select
 def write_pdf(score: Score, title: str, bars: int, path: Path, *, harmony: Harmony | None = None,
               tabs: dict[int, list[Pluck]] | None = None, lyrics: Lyrics | None = None) -> None:
     score.validate()
-    words_by_bar = lyric_bars(score, lyrics)
+    words_by_bar = lyric_bars(score, lyrics, score.audio_time(bars * score.bar_ticks))
     bars = max(bars, max(words_by_bar, default=-1) + 1)
     with NamedTemporaryFile(prefix=".bapu-", suffix=".pdf", dir=path.parent, delete=False) as file:
         temporary = Path(file.name)
@@ -476,6 +485,7 @@ class ScoreBoard(QAbstractScrollArea):
         self.tabs = None
         self.words_by_bar = {}
         self.play_tick = None
+        self.active_word = None
         self.bars = 0
         self.selected = 0
         self.on_select = on_select
@@ -501,7 +511,7 @@ class ScoreBoard(QAbstractScrollArea):
                   *, duration: float = 0, show_tab: bool = False, lyrics: Lyrics | None = None):
         self.score, self.bars, self.selected, self.harmony = score, bars, selected, harmony
         self.tabs = tablature_bars(score, harmony, duration) if show_tab and score and harmony else None
-        self.words_by_bar = lyric_bars(score, lyrics) if score else {}
+        self.words_by_bar = lyric_bars(score, lyrics, duration or float("inf")) if score else {}
         self.bars = max(self.bars, max(self.words_by_bar, default=-1) + 1)
         self.update_range()
         self.viewport().update()
@@ -514,6 +524,11 @@ class ScoreBoard(QAbstractScrollArea):
         if tick is not None:
             self.reveal(min(self.bars - 1, int(tick // self.score.bar_ticks)))
         self.viewport().update()
+
+    def set_active_word(self, source_s: float | None):
+        if source_s != self.active_word:
+            self.active_word = source_s
+            self.viewport().update()
 
     def reveal(self, bar: int):
         height = self.row_height()
@@ -544,7 +559,7 @@ class ScoreBoard(QAbstractScrollArea):
                                          width - 9, height - 10), self.score, bar, bar == self.selected, True,
                          harmony=self.harmony, tab=self.tabs.get(bar, []) if self.tabs is not None else None,
                          lyrics=self.words_by_bar.get(bar, []) if self.words_by_bar else None,
-                         play_tick=tick if playing else None)
+                         play_tick=tick if playing else None, active_word=self.active_word)
 
     def mousePressEvent(self, event):
         x, y = event.position().x(), event.position().y()

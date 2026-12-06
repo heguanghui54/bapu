@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, replace
+from html import escape
 import json
 import os
 from pathlib import Path
@@ -11,11 +12,11 @@ import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
 
-from PySide6.QtCore import QEvent, QProcess, QSettings, Qt, QTimer
+from PySide6.QtCore import QEvent, QProcess, QSettings, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
+    QAbstractSlider, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+    QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMainWindow,
     QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter,
     QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -39,6 +40,7 @@ QLabel#brand { color: #253e85; font-size: 24px; font-weight: 700; }
 QLabel#title { color: #1e293b; font-size: 23px; font-weight: 700; }
 QLabel#section { color: #1e293b; font-size: 16px; font-weight: 650; }
 QLabel#quiet { color: #526177; }
+QLabel#vocal_lyrics { color: #334155; font-size: 16px; padding: 3px 0; }
 QLabel#draft { color: #744724; background: #fbebda; border-radius: 5px; padding: 4px 8px; }
 QPushButton { min-height: 30px; padding: 3px 11px; background: #ffffff; border: 1px solid #cbd5e1;
               border-radius: 6px; }
@@ -61,6 +63,13 @@ DUET_PLAYBACK = "主旋律＋吉他"
 TAB_PLAYBACK = "吉他六线谱"
 TAB_DUET_PLAYBACK = "主旋律＋六线谱"
 ARRANGEMENT_SOURCES = (GUITAR_PLAYBACK, DUET_PLAYBACK, TAB_PLAYBACK, TAB_DUET_PLAYBACK)
+VOCAL_SOURCES = {
+    "人声＋吉他六线谱": ("tab", False),
+    "人声＋吉他扫弦": ("strum", False),
+    "人声＋简谱导唱": (None, True),
+    "人声＋简谱＋吉他六线谱": ("tab", True),
+    "人声＋歌词": (None, False),
+}
 
 
 def label(message: str, style="", wrap=False):
@@ -119,7 +128,7 @@ class Window(QMainWindow):
         self.stem_mixer = None
         self.stem_choices = {}
         self.timer = QTimer(self)
-        self.timer.setInterval(120)
+        self.timer.setInterval(50)
         self.timer.timeout.connect(self.poll)
         self.timer.start()
         self.setup_ui()
@@ -138,6 +147,13 @@ class Window(QMainWindow):
     def score_lyrics(self):
         if self.project and self.project.active_track in (MIX, "vocals"):
             return self.project.lyrics
+        return None
+
+    @property
+    def vocal_score(self):
+        if self.project:
+            vocal = self.project.tracks.get("vocals")
+            return (vocal.score if vocal else None) or self.score or self.project.score
         return None
 
     def setup_ui(self):
@@ -204,6 +220,7 @@ class Window(QMainWindow):
         self.lyrics_button = QPushButton("歌词")
         lyrics_menu = QMenu(self.lyrics_button)
         lyrics_menu.addAction("导入歌词时间轴…", self.import_lyrics)
+        self.lyric_offset_action = lyrics_menu.addAction("校准歌词时间…", self.adjust_lyric_offset)
         self.remove_lyrics_action = lyrics_menu.addAction("移除歌词时间轴", self.remove_lyrics)
         self.lyrics_button.setMenu(lyrics_menu)
         title_row.addWidget(self.lyrics_button)
@@ -243,6 +260,7 @@ class Window(QMainWindow):
         self.seek.setAccessibleName("全曲播放位置")
         self.seek.valueChanged.connect(self.seek_changed)
         self.seek.sliderReleased.connect(self.seek_playback)
+        self.seek.actionTriggered.connect(self.seek_action)
         play_row.addWidget(self.seek, 1)
         self.time = label("00:00 / 00:00", "quiet")
         play_row.addWidget(self.time)
@@ -256,6 +274,13 @@ class Window(QMainWindow):
         self.stem_play = button("播放分轨", self.play_stems)
         self.stem_play.setToolTip("从当前播放位置同步播放勾选的音轨")
         stem_row.addWidget(self.stem_play)
+        self.vocal_play = QPushButton("人声＋谱面伴奏")
+        self.vocal_play.setToolTip("分离人声、谱面伴奏与歌词共用播放位置")
+        vocal_menu = QMenu(self.vocal_play)
+        self.vocal_actions = {name: vocal_menu.addAction(name, lambda _checked=False, source=name: self.play_vocal(source))
+                              for name in VOCAL_SOURCES}
+        self.vocal_play.setMenu(vocal_menu)
+        stem_row.addWidget(self.vocal_play)
         stem_row.addWidget(button("全选", lambda: self.choose_stems(set(self.stem_choices))))
         self.stem_solo = button("独听当前", lambda: self.choose_stems({self.project.active_track}))
         stem_row.addWidget(self.stem_solo)
@@ -270,7 +295,9 @@ class Window(QMainWindow):
         stem_scroll.setWidget(stem_list)
         stem_row.addWidget(stem_scroll, 1)
         editor_layout.addWidget(self.stem_controls)
-        self.lyric_line = label("", "quiet", True)
+        self.lyric_line = label("", "vocal_lyrics", True)
+        self.lyric_line.setTextFormat(Qt.TextFormat.RichText)
+        self.lyric_line.setAccessibleName("同步歌词")
         editor_layout.addWidget(self.lyric_line)
 
         self.empty_score = QFrame(objectName="empty")
@@ -406,6 +433,7 @@ class Window(QMainWindow):
         self.harmony_button.setEnabled(bool(self.project) and not self.busy())
         self.lyrics_button.setEnabled(bool(self.project) and not self.busy())
         self.remove_lyrics_action.setEnabled(bool(self.project and self.project.lyrics))
+        self.lyric_offset_action.setEnabled(bool(self.project and self.project.lyrics))
         self.tracks.setEnabled(not self.busy())
         editing = self.job_kind not in ("analyze", "separate") or not self.busy()
         self.notes.setEnabled(editing)
@@ -442,6 +470,11 @@ class Window(QMainWindow):
         self.tab_duet_action.setEnabled(bool(self.score and self.score.notes))
         self.show_tab.setVisible(bool(self.score and self.project.harmony))
         self.tab_export_action.setEnabled(bool(self.score and self.project.harmony))
+        self.vocal_play.setVisible("vocals" in self.project.tracks)
+        vocal_score = self.vocal_score
+        for source, (guitar, melody) in VOCAL_SOURCES.items():
+            self.vocal_actions[source].setEnabled(bool((not guitar or (vocal_score and self.project.harmony))
+                                                       and (not melody or (vocal_score and vocal_score.notes))))
         self.update_timeline()
         self.review_badge.setVisible(bool(self.score))
         if self.score:
@@ -517,7 +550,7 @@ class Window(QMainWindow):
         self.score_header.setText(f"简谱    1 = {KEY_NAMES[tonic]}    {score.numerator}/{score.denominator}    ♩ = {score.bpm:g}{key}")
 
     def follow_toggled(self, enabled):
-        seconds = self.stem_mixer.position if enabled and self.stem_mixer else None
+        seconds = self.stem_mixer.audible_position if enabled and self.stem_mixer else None
         self.follow_at(seconds)
 
     def update_tablature(self):
@@ -954,6 +987,20 @@ class Window(QMainWindow):
             self.refresh()
             self.status.setText("已移除歌词时间轴")
 
+    def adjust_lyric_offset(self):
+        if not self.project or not self.project.lyrics or self.busy():
+            return
+        lyrics = self.project.lyrics
+        offset, accepted = QInputDialog.getDouble(
+            self, "校准歌词时间", "整体偏移（秒）。正值让歌词晚出现，负值让歌词早出现。",
+            lyrics.offset_s, -60, 60, 3,
+        )
+        if accepted and offset != lyrics.offset_s:
+            self.project.lyrics = replace(lyrics, offset_s=offset)
+            self.dirty = True
+            self.refresh()
+            self.status.setText(f"歌词时间偏移 {offset:+.3f} 秒")
+
     def import_harmony(self):
         if not self.project or self.busy():
             return
@@ -1027,15 +1074,25 @@ class Window(QMainWindow):
         self.seek.setRange(0, round(self.playback_duration() * 10))
         self.seek_changed(self.seek.value())
 
-    def seek_changed(self, value):
+    def seek_changed(self, value, position=None):
         self.time.setText(f"{self.playback_source} {clock(value / 10)} / {clock(self.playback_duration())}")
         lyrics = self.project.lyrics if self.project else None
         self.lyric_line.setVisible(bool(lyrics))
+        active = None
         if lyrics:
-            seconds = value / 10
+            seconds = value / 10 if position is None else position
             if self.playback_source == "简谱" and self.score:
                 seconds = self.score.audio_time(round(seconds * self.score.bpm * TPQ / 60))
-            self.lyric_line.setText(lyrics.text_at(seconds) or "歌词时间轴")
+            before, word, after, active = lyrics.lyric_at(seconds)
+            if word:
+                content = (f'{escape(before)}<span style="background-color:#d8e5ff;color:#253e85;font-weight:700;">'
+                           f'{escape(word)}</span>{escape(after)}')
+            else:
+                content = escape(before) or "歌词时间轴"
+            if self.lyric_line.text() != content:
+                self.lyric_line.setText(content)
+        if self.score:
+            self.board.set_active_word(active if self.follow_score.isChecked() else None)
 
     def seek_playback(self):
         if self.full_playback is None and self.stem_mixer is None:
@@ -1043,7 +1100,9 @@ class Window(QMainWindow):
         if self.seek.value() >= self.seek.maximum():
             self.stop_audio()
             return
-        if self.stem_mixer is not None:
+        if self.stem_mixer is not None and self.playback_source in VOCAL_SOURCES:
+            self.play_vocal(self.playback_source, seeking=True)
+        elif self.stem_mixer is not None:
             self.play_stems(seeking=True)
         elif self.playback_source == "简谱":
             self.play_melody()
@@ -1052,6 +1111,10 @@ class Window(QMainWindow):
                              tablature=self.playback_source in (TAB_PLAYBACK, TAB_DUET_PLAYBACK))
         else:
             self.play_recording()
+
+    def seek_action(self, action):
+        if not self.seek.isSliderDown() and action != QAbstractSlider.SliderAction.SliderMove.value:
+            QTimer.singleShot(0, self.seek_playback)
 
     def full_start(self, source: str, *, keep_position=False) -> float:
         position = self.seek.value() / 10
@@ -1113,26 +1176,61 @@ class Window(QMainWindow):
     def update_stems(self):
         selected = self.selected_stems()
         self.stem_play.setEnabled(bool(selected))
-        if self.stem_mixer is not None:
+        if self.stem_mixer is not None and self.playback_source == STEM_PLAYBACK:
             self.stem_mixer.select(selected)
             if not self.busy():
                 self.status.setText(f"正在播放 {len(selected)} 条音轨" if selected else "音轨已静音，播放进度继续")
 
     def play_stems(self, checked=False, *, seeking=False):
-        if not self.project or not self.project.tracks or (self.stem_mixer is not None and not seeking):
+        if (not self.project or not self.project.tracks
+                or (self.stem_mixer is not None and self.playback_source == STEM_PLAYBACK and not seeking)):
             return
         if self.playback_source != STEM_PLAYBACK and self.full_playback is not None:
             started, first, last = self.full_playback
             self.seek.setValue(round(min(last, first + monotonic() - started) * 10))
-        from bapu.mixer import StemMixer
-
         self.stop_audio()
         if self.playback_source == "简谱" or self.seek.value() >= self.seek.maximum():
             self.seek.setValue(0)
         self.playback_source = STEM_PLAYBACK
         self.update_timeline()
         paths = {name: track.audio for name, track in self.project.tracks.items()}
-        self.stem_mixer = StemMixer(paths, self.selected_stems(), self.seek.value() / 10)
+        self.begin_stem_playback(paths, self.selected_stems())
+
+    def play_vocal(self, source, *, seeking=False):
+        if not self.project or "vocals" not in self.project.tracks:
+            return
+        from bapu.audio import score_accompaniment
+
+        guitar, melody = VOCAL_SOURCES[source]
+        score = self.vocal_score
+        vocal = self.project.tracks["vocals"]
+        position = self.seek.value() / 10
+        if not seeking and self.stem_mixer is not None:
+            position = self.stem_mixer.audible_position
+        elif self.playback_source == "简谱" and self.score:
+            position = self.score.audio_time(round(position * self.score.bpm * TPQ / 60))
+        try:
+            if (guitar and (not score or not self.project.harmony)) or (melody and (not score or not score.notes)):
+                raise ValueError("请先生成对应的简谱或吉他和弦")
+            accompaniment = (score_accompaniment(score, self.project.harmony, self.project.duration, guitar=guitar,
+                                                  melody=melody, program=self.instrument.currentData())
+                             if guitar or melody else None)
+            self.stop_audio()
+            if vocal.score and self.project.active_track != "vocals":
+                self.select_track_by_name("vocals")
+            if guitar == "tab":
+                self.show_tab.setChecked(True)
+            self.playback_source = source
+            self.update_timeline()
+            self.seek.setValue(round(10 * position) if position < self.project.duration - 0.05 else 0)
+            self.begin_stem_playback({"vocals": vocal.audio}, {"vocals"}, accompaniment=accompaniment)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.show_error("人声同步试听失败", exc)
+
+    def begin_stem_playback(self, paths, selected, *, accompaniment=None):
+        from bapu.mixer import StemMixer
+
+        self.stem_mixer = StemMixer(paths, selected, self.seek.value() / 10, accompaniment=accompaniment)
         self.playing = True
         self.stop_button.setEnabled(True)
         self.status.setText("正在缓冲同步音轨…")
@@ -1144,10 +1242,16 @@ class Window(QMainWindow):
                 raise mixer.error
             if mixer.stream is None and mixer.ready.is_set() and mixer.frame < mixer.end:
                 mixer.open_output()
-                self.update_stems()
+                if self.playback_source in VOCAL_SOURCES:
+                    self.status.setText(f"正在同步播放 {self.playback_source}")
+                else:
+                    self.update_stems()
             if not self.seek.isSliderDown():
-                self.seek.setValue(round(mixer.position * 10))
-                self.follow_at(mixer.position)
+                position = mixer.position if mixer.finished.is_set() else mixer.audible_position
+                with QSignalBlocker(self.seek):
+                    self.seek.setValue(round(position * 10))
+                self.seek_changed(self.seek.value(), position=position)
+                self.follow_at(position)
             if mixer.finished.is_set() or (mixer.ready.is_set() and mixer.stream is None and mixer.frame >= mixer.end):
                 self.stop_audio()
                 if not self.busy():
@@ -1201,6 +1305,8 @@ class Window(QMainWindow):
             self.play_melody()
         elif self.full_playback is not None and self.playback_source in (DUET_PLAYBACK, TAB_DUET_PLAYBACK):
             self.play_guitar(melody=True, tablature=self.playback_source == TAB_DUET_PLAYBACK)
+        elif self.stem_mixer is not None and VOCAL_SOURCES.get(self.playback_source, (None, False))[1]:
+            self.play_vocal(self.playback_source)
 
     def play(self, pcm, message, *, start=None):
         import sounddevice as sd

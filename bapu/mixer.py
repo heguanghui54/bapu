@@ -1,5 +1,6 @@
 """Stream aligned stems through one output with a live track selection."""
 
+from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -15,8 +16,10 @@ class StemMixer:
     READ_FRAMES = 4096
     OUTPUT_FRAMES = 1024
 
-    def __init__(self, tracks: dict[str, Path], selected: set[str], start: float):
+    def __init__(self, tracks: dict[str, Path], selected: set[str], start: float, *,
+                 accompaniment: Callable[[int, int, int], np.ndarray] | None = None):
         self.tracks = tracks
+        self.accompaniment = accompaniment
         self.start = start
         self.rate = 0
         self.frame = 0
@@ -29,6 +32,7 @@ class StemMixer:
         self.blocks = Queue(maxsize=8)
         self.block = None
         self.offset = 0
+        self.output_blocks = ()
         self.select(selected)
         self.gains = self.selection
         self.scratch = np.empty((self.OUTPUT_FRAMES, 2), dtype=np.float32)
@@ -37,10 +41,24 @@ class StemMixer:
 
     def select(self, selected: set[str]):
         self.selection = tuple(float(name in selected) for name in self.tracks)
+        if self.accompaniment is not None:
+            self.selection += (1.0,)
 
     @property
     def position(self) -> float:
         return self.frame / self.rate if self.ready.is_set() and self.rate else self.start
+
+    @property
+    def audible_position(self) -> float:
+        """Report the source frame reaching the speakers, accounting for queued device buffers."""
+        blocks = self.output_blocks
+        if not blocks or self.stream is None:
+            return self.position
+        now = self.stream.time
+        for when, first, count in reversed(blocks):
+            if now >= when:
+                return first / self.rate + min(count / self.rate, now - when)
+        return blocks[0][1] / self.rate
 
     def read(self):
         try:
@@ -59,11 +77,13 @@ class StemMixer:
                     if self.stopping.is_set():
                         break
                     count = min(self.READ_FRAMES, self.end - first)
-                    block = np.zeros((len(tracks), count, 2), dtype=np.float32)
+                    block = np.zeros((len(tracks) + int(self.accompaniment is not None), count, 2), dtype=np.float32)
                     for index, track in enumerate(tracks):
                         remaining = max(0, track.frames - first)
                         data = track.read(min(remaining, count), dtype="float32", always_2d=True)
                         block[index, :len(data)] = data
+                    if self.accompaniment is not None:
+                        block[-1] = self.accompaniment(first, count, self.rate)
                     while not self.stopping.is_set():
                         try:
                             self.blocks.put(block, timeout=0.05)
@@ -86,11 +106,12 @@ class StemMixer:
         except sd.PortAudioError as exc:
             raise AudioError(str(exc)) from exc
 
-    def render(self, out, frames, _time, _status):
+    def render(self, out, frames, time_info, _status):
         out.fill(0)
         if self.error is not None:
             raise sd.CallbackAbort
         selected = self.selection
+        first = self.frame
         written = 0
         fade = len(self.fade)
         while written < frames and self.frame < self.end:
@@ -119,6 +140,8 @@ class StemMixer:
                 self.block = None
         if written:
             self.gains = selected
+        if time_info is not None and time_info.outputBufferDacTime > 0:
+            self.output_blocks = (*self.output_blocks[-31:], (time_info.outputBufferDacTime, first, written))
         np.clip(out, -1, 1, out=out)
         if self.frame >= self.end:
             raise sd.CallbackStop
