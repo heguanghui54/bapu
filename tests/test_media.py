@@ -2,6 +2,7 @@ from pathlib import Path
 from io import BytesIO
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import mido
 import numpy as np
@@ -11,10 +12,11 @@ from PySide6.QtWidgets import QApplication
 
 from bapu.analysis import MODEL_RATE, join_candidate_sustains, join_sustained_notes
 from bapu.audio import (
-    AudioError, RELEASE_SECONDS, decode, guitar_strokes, prepare_import, probe, read_segment,
+    AudioError, GUITAR_PROGRAM, RELEASE_SECONDS, add_sample, decode, guitar_strokes, prepare_import, probe, read_segment,
     render_arrangement, render_melody,
 )
 from bapu.harmony import Change, Harmony
+from bapu.guitar import TUNING, tablature_bars
 from bapu.lyrics import read_lyrics
 from bapu.mixer import StemMixer
 from bapu.notation import ScoreBoard, measure_chords, symbols, write_pdf
@@ -161,6 +163,29 @@ class MediaTests(unittest.TestCase):
             self.assertTrue(path.read_bytes().startswith(b"%PDF-"))
             self.assertGreater(path.stat().st_size, 2000)
 
+    def test_tablature_strings_frets_and_playback_use_the_same_events(self):
+        score = Score(anchors=[0.0, 0.43, 1.03, 1.45, 2.10],
+                      notes=[Note(69, TPQ, TPQ * 2)])
+        harmony = Harmony([Change(0.0, "C"), Change(1.03, "F/A"), Change(1.45, "N")], [Change(0.0, "C")])
+        plucks = tablature_bars(score, harmony, 2.10)[0]
+        self.assertEqual([pluck.tick for pluck in plucks], list(range(0, 3 * TPQ, TPQ // 2)))
+        self.assertEqual((plucks[0].string, plucks[0].fret), (1, 3))
+        self.assertEqual((plucks[4].string, plucks[4].fret), (1, 0))
+        with patch("bapu.audio.add_sample", wraps=add_sample) as samples:
+            solo, rate = render_arrangement(score, harmony, 2.10, tablature=True)
+        self.assertEqual([(call.args[3], call.args[4], call.args[6]) for call in samples.call_args_list],
+                         [(TUNING[pluck.string] + pluck.fret,
+                           round(score.audio_time(pluck.tick) * rate), GUITAR_PROGRAM) for pluck in plucks])
+        self.assertTrue(np.any(solo[:rate // 5]))
+        duet, _ = render_arrangement(score, harmony, 2.10, melody=True, tablature=True)
+        tail, _ = render_arrangement(score, harmony, 2.10, start_s=0.71, melody=True, tablature=True)
+        np.testing.assert_array_equal(duet[round(0.71 * rate):], tail)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "吉他六线谱.pdf"
+            write_pdf(score, "吉他六线谱", score.bar_count(2.10), path,
+                      harmony=harmony, tabs=tablature_bars(score, harmony, 2.10))
+            self.assertTrue(path.read_bytes().startswith(b"%PDF-"))
+
     def test_full_score_renders_across_bars_and_seeks(self):
         score = Score(notes=[Note(60, 0, TPQ), Note(67, 8 * TPQ, TPQ)])
         full, rate = render_melody(score)
@@ -219,7 +244,11 @@ class MediaTests(unittest.TestCase):
             path.write_text("[00:00.50]<00:00.50>长<00:01.06>音\n", encoding="utf-8")
             lyrics = read_lyrics(path, 3)
             self.assertEqual(lyrics.word_starts, [0.5, 1.06])
-            self.assertEqual(join_candidate_sustains(candidates, audio, lyrics), candidates)
+            self.assertEqual(join_candidate_sustains(candidates, audio, lyrics), merged)
+            softer = audio.copy()
+            softer[round(0.995 * MODEL_RATE):round(1.035 * MODEL_RATE)] *= 0.35
+            self.assertEqual(join_candidate_sustains(candidates, softer), merged)
+            self.assertEqual(join_candidate_sustains(candidates, softer, lyrics), candidates)
             path.write_text("[00:00.50]长音", encoding="utf-8")
             self.assertEqual(join_candidate_sustains(candidates, audio, read_lyrics(path, 3)), merged)
         # A consonant can be loud enough to fill the gap in the volume envelope.

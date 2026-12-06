@@ -10,7 +10,7 @@ from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPageLayout, QPageSize, QPainter, QPainterPath, QPdfWriter, QPen
 from PySide6.QtWidgets import QAbstractScrollArea
 
-from bapu.guitar import finger_groups, guitar_voicing
+from bapu.guitar import Pluck, finger_groups, guitar_voicing, tablature_bars
 from bapu.harmony import Harmony, key_name
 from bapu.score import GRID, Score, TPQ
 
@@ -22,6 +22,7 @@ INK = QColor("#1e293b")
 MUTED = QColor("#526177")
 ACCENT = QColor("#304d9b")
 HARMONY_HEIGHT = 86
+TAB_HEIGHT = 91
 
 
 @dataclass(frozen=True)
@@ -166,16 +167,52 @@ def draw_chords(painter: QPainter, labels, x_at) -> None:
         painter.drawLine(QPointF(onset, 100), QPointF(onset, 105))
 
 
+def draw_tablature(painter: QPainter, plucks: list[Pluck], x_at, top: float,
+                   beat_ticks: int, background: QColor) -> None:
+    painter.setFont(notation_font(9))
+    for line, name in enumerate(("e", "B", "G", "D", "A", "E")):
+        y = top + line * 10
+        painter.setPen(QPen(MUTED, 0.8))
+        painter.drawLine(QPointF(24, y), QPointF(386, y))
+        painter.drawText(QRectF(9, y - 5, 11, 10), Qt.AlignmentFlag.AlignCenter, name)
+    painter.drawLine(QPointF(24, top), QPointF(24, top + 50))
+    painter.drawLine(QPointF(386, top), QPointF(386, top + 50))
+
+    painter.setFont(notation_font(14, QFont.Weight.DemiBold))
+    baseline = top + 61
+    beat_positions = []
+    for pluck in plucks:
+        x = min(381, max(29, x_at(pluck.tick)))
+        y = top + (5 - pluck.string) * 10
+        label = str(pluck.fret)
+        width = 9 * len(label) + 3
+        painter.setPen(INK)
+        painter.fillRect(QRectF(x - width / 2, y - 5, width, 10), background)
+        painter.drawText(QRectF(x - width / 2, y - 8, width, 16), Qt.AlignmentFlag.AlignCenter, label)
+        painter.setPen(QPen(MUTED, 0.8))
+        painter.drawLine(QPointF(x, baseline - 4), QPointF(x, baseline + 10))
+        beat_positions.append((pluck.tick, x))
+    for (tick, x), (next_tick, next_x) in zip(beat_positions, beat_positions[1:]):
+        if tick // beat_ticks == next_tick // beat_ticks:
+            painter.setPen(QPen(MUTED, 1.6))
+            painter.drawLine(QPointF(x, baseline + 10), QPointF(next_x, baseline + 10))
+            if next_tick - tick < beat_ticks // 2:
+                painter.drawLine(QPointF(x, baseline + 7), QPointF(next_x, baseline + 7))
+
+
 def draw_measure(painter: QPainter, rect: QRectF, score: Score, bar: int, selected=False, show_edits=False, *,
-                 harmony: Harmony | None = None, play_tick: float | None = None) -> None:
+                 harmony: Harmony | None = None, tab: list[Pluck] | None = None,
+                 play_tick: float | None = None) -> None:
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.translate(rect.left(), rect.top())
     extra = HARMONY_HEIGHT if harmony else 0
-    painter.scale(rect.width() / 400, rect.height() / (102 + extra))
+    height = 102 + extra + (TAB_HEIGHT if tab is not None else 0)
+    painter.scale(rect.width() / 400, rect.height() / height)
     painter.setPen(QPen(ACCENT if play_tick is not None else QColor("#d5dfe9"), 1))
-    painter.setBrush(QColor("#eaf0ff") if selected or play_tick is not None else QColor("#ffffff"))
-    painter.drawRoundedRect(QRectF(1, 1, 398, 100 + extra), 8, 8)
+    background = QColor("#eaf0ff") if selected or play_tick is not None else QColor("#ffffff")
+    painter.setBrush(background)
+    painter.drawRoundedRect(QRectF(1, 1, 398, height - 2), 8, 8)
     painter.setPen(ACCENT if selected else MUTED)
     painter.setFont(notation_font(12, QFont.Weight.DemiBold))
     painter.drawText(QRectF(12, 5, 58, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"{bar + 1:02d}")
@@ -246,7 +283,7 @@ def draw_measure(painter: QPainter, rect: QRectF, score: Score, bar: int, select
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(path)
         beginning += cell_width
-    if harmony or play_tick is not None:
+    if harmony or tab is not None or play_tick is not None:
         ticks.append((bar + 1) * score.bar_ticks)
         centers.append(beginning)
 
@@ -257,12 +294,15 @@ def draw_measure(painter: QPainter, rect: QRectF, score: Score, bar: int, select
 
         if harmony:
             draw_chords(painter, measure_chords(harmony, score, bar), x_at)
+        if tab is not None:
+            draw_tablature(painter, tab, x_at, 104 + extra, score.beat_ticks, background)
         if play_tick is not None:
-            painter.fillRect(QRectF(x_at(play_tick) - 4, 94 + extra, 8, 3), ACCENT)
+            painter.fillRect(QRectF(x_at(play_tick) - 4, height - 8, 8, 3), ACCENT)
     painter.restore()
 
 
-def write_pdf(score: Score, title: str, bars: int, path: Path, *, harmony: Harmony | None = None) -> None:
+def write_pdf(score: Score, title: str, bars: int, path: Path, *, harmony: Harmony | None = None,
+              tabs: dict[int, list[Pluck]] | None = None) -> None:
     score.validate()
     with NamedTemporaryFile(prefix=".bapu-", suffix=".pdf", dir=path.parent, delete=False) as file:
         temporary = Path(file.name)
@@ -279,7 +319,8 @@ def write_pdf(score: Score, title: str, bars: int, path: Path, *, harmony: Harmo
             page = writer.pageLayout().paintRectPixels(144)
             scale = page.width() / 550
             page_height = page.height() / scale
-            row_height = round((102 + HARMONY_HEIGHT) * 271 / 400) + 5 if harmony else 69
+            measure_height = 102 + (HARMONY_HEIGHT if harmony else 0) + (TAB_HEIGHT if tabs is not None else 0)
+            row_height = 69 if measure_height == 102 else round(measure_height * 271 / 400) + 5
             rows = int((page_height - 96) / row_height)
             per_page = 2 * rows
             for start in range(0, bars, per_page):
@@ -296,10 +337,13 @@ def write_pdf(score: Score, title: str, bars: int, path: Path, *, harmony: Harmo
                 meta = f"1 = {KEY_NAMES[tonic]}   ·   {score.numerator}/{score.denominator}   ·   ♩ = {score.bpm:g}   ·   {status}"
                 if harmony:
                     meta += "   ·   SheetSage2 和弦与调性"
+                if tabs is not None:
+                    meta += "   ·   TAB EADGBE"
                 painter.drawText(0, 46, meta)
                 for index in range(min(per_page, bars - start)):
+                    bar = start + index
                     draw_measure(painter, QRectF((index % 2) * 279, 62 + (index // 2) * row_height, 271, row_height - 5),
-                                 score, start + index, harmony=harmony)
+                                 score, bar, harmony=harmony, tab=tabs.get(bar, []) if tabs is not None else None)
                 painter.setPen(MUTED)
                 painter.drawText(QRectF(0, page_height - 22, 550, 16), Qt.AlignmentFlag.AlignRight,
                                  f"{start // per_page + 1} / {(bars + per_page - 1) // per_page}")
@@ -319,6 +363,7 @@ class ScoreBoard(QAbstractScrollArea):
         super().__init__()
         self.score = None
         self.harmony = None
+        self.tabs = None
         self.play_tick = None
         self.bars = 0
         self.selected = 0
@@ -333,15 +378,17 @@ class ScoreBoard(QAbstractScrollArea):
         return max(1, min(3, self.viewport().width() // 270))
 
     def row_height(self):
-        return 112 + (HARMONY_HEIGHT if self.harmony else 0)
+        return 112 + (HARMONY_HEIGHT if self.harmony else 0) + (TAB_HEIGHT if self.tabs is not None else 0)
 
     def update_range(self):
         rows = (self.bars + self.columns() - 1) // self.columns()
         self.verticalScrollBar().setRange(0, max(0, rows * self.row_height() + 12 - self.viewport().height()))
         self.verticalScrollBar().setPageStep(self.viewport().height())
 
-    def set_score(self, score: Score | None, bars: int, selected: int, harmony: Harmony | None = None):
+    def set_score(self, score: Score | None, bars: int, selected: int, harmony: Harmony | None = None,
+                  *, duration: float = 0, show_tab: bool = False):
         self.score, self.bars, self.selected, self.harmony = score, bars, selected, harmony
+        self.tabs = tablature_bars(score, harmony, duration) if show_tab and score and harmony else None
         self.update_range()
         self.viewport().update()
 
@@ -381,7 +428,8 @@ class ScoreBoard(QAbstractScrollArea):
             playing = tick is not None and int(tick // self.score.bar_ticks) == bar
             draw_measure(painter, QRectF(7 + width * (bar % columns), 7 + height * (bar // columns) - offset,
                                          width - 9, height - 10), self.score, bar, bar == self.selected, True,
-                         harmony=self.harmony, play_tick=tick if playing else None)
+                         harmony=self.harmony, tab=self.tabs.get(bar, []) if self.tabs is not None else None,
+                         play_tick=tick if playing else None)
 
     def mousePressEvent(self, event):
         x, y = event.position().x(), event.position().y()

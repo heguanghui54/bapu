@@ -2,15 +2,14 @@
 
 from functools import lru_cache
 from importlib.resources import files
-from math import ceil
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 
-from bapu.guitar import TUNING, guitar_voicing
+from bapu.guitar import TUNING, chord_pulses, guitar_arpeggio
 from bapu.harmony import Harmony
-from bapu.score import GRID, Note, Score, TPQ
+from bapu.score import Note, Score, TPQ
 
 INSTRUMENTS = {
     0: "三角钢琴",
@@ -188,15 +187,7 @@ def render_melody(score: Score, bar: int | None = None, rate: int = 44100, *,
 
 def guitar_strokes(score: Score, harmony: Harmony, duration: float):
     """Yield one strum per beat, plus chord changes that fall between beats."""
-    unit = min(GRID, score.beat_ticks)
-    changes = {max(0, round(score.tick_at(change.time_s) / unit) * unit): change.value
-               for change in harmony.chords}
-    end_tick = max(0, ceil(score.tick_at(duration)))
-    ticks = sorted(set(range(0, end_tick, score.beat_ticks)) | {tick for tick in changes if tick < end_tick})
-    frets = None
-    for tick, next_tick in zip(ticks, [*ticks[1:], end_tick]):
-        if tick in changes:
-            frets = guitar_voicing(changes[tick])
+    for tick, next_tick, frets, _changed in chord_pulses(score, harmony, duration, score.beat_ticks):
         if not frets:
             continue
         onset = score.audio_time(tick)
@@ -210,20 +201,26 @@ def guitar_strokes(score: Score, harmony: Harmony, duration: float):
 
 
 def render_arrangement(score: Score, harmony: Harmony, duration: float, *, start_s: float = 0,
-                       program: int = 0, melody: bool = False, rate: int = 44100) -> tuple[np.ndarray, int]:
+                       program: int = 0, melody: bool = False, tablature: bool = False,
+                       rate: int = 44100) -> tuple[np.ndarray, int]:
     """Play the guitar and optional lead against the same source beat positions."""
-    strokes = list(guitar_strokes(score, harmony, duration))
+    if tablature:
+        strokes = [(score.audio_time(pluck.tick), min(duration, score.audio_time(pluck.end)),
+                    pluck.velocity, (pluck.pitch,)) for pluck in guitar_arpeggio(score, harmony, duration)]
+    else:
+        strokes = list(guitar_strokes(score, harmony, duration))
     if not strokes:
         raise AudioError("这个工程没有可播放的吉他和弦")
     first = min(round(duration * rate), max(0, round(start_s * rate)))
     audio = np.zeros((round(duration * rate) - first, 2), dtype=np.float32)
     fade = np.linspace(1, 0, max(1, round(rate * 0.015)), dtype=np.float32)[:, None]
+    guitar_gain = (0.90 if melody else 1.12) if tablature else (0.42 if melody else 0.65)
     for onset, offset, velocity, pitches in strokes:
         stagger = min(0.009, (offset - onset) / (2 * len(pitches)))
         for string, pitch in enumerate(pitches):
             add_sample(audio, first, rate, pitch, round((onset + string * stagger) * rate), round(offset * rate),
                        GUITAR_PROGRAM, velocity - min(9, string * 2), fade, tail=round(0.13 * rate),
-                       gain=0.42 if melody else 0.65)
+                       gain=guitar_gain)
     if melody:
         for note in score.notes:
             add_sample(audio, first, rate, note.pitch, round(score.audio_time(note.start) * rate),

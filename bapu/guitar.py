@@ -2,9 +2,12 @@
 
 from functools import lru_cache
 from itertools import product
+from dataclasses import dataclass
+from math import ceil
 import re
 
-from bapu.harmony import NATURALS
+from bapu.harmony import NATURALS, Harmony
+from bapu.score import GRID, Score
 
 TUNING = (40, 45, 50, 55, 59, 64)
 NOTE = r"[A-G](?:[#b]{1,2})?"
@@ -130,3 +133,69 @@ def guitar_voicing(symbol: str) -> tuple[int, ...] | None:
             if best_cost is None or cost < best_cost:
                 best, best_cost = shape, cost
     return best
+
+
+def chord_pulses(score: Score, harmony: Harmony, duration: float, step: int):
+    """Yield score ticks, stroke lengths and current frets, including offbeat changes."""
+    unit = min(GRID, step)
+    changes = {max(0, round(score.tick_at(change.time_s) / unit) * unit): change.value
+               for change in harmony.chords}
+    end_tick = max(0, ceil(score.tick_at(duration)))
+    ticks = sorted(set(range(0, end_tick, step)) | {tick for tick in changes if tick < end_tick})
+    frets = None
+    for tick, next_tick in zip(ticks, [*ticks[1:], end_tick]):
+        changed = tick in changes
+        if changed:
+            frets = guitar_voicing(changes[tick])
+        yield tick, next_tick, frets, changed
+
+
+@dataclass(frozen=True)
+class Pluck:
+    tick: int
+    end: int
+    string: int
+    fret: int
+    velocity: int
+
+    @property
+    def pitch(self) -> int:
+        return TUNING[self.string] + self.fret
+
+
+def guitar_arpeggio(score: Score, harmony: Harmony, duration: float) -> list[Pluck]:
+    """Choose the performed string and fret once for both TAB and playback."""
+    pulses = list(chord_pulses(score, harmony, duration, score.beat_ticks // 2))
+    next_change = pulses[-1][1] if pulses else 0
+    change_ends = []
+    for tick, _, _, changed in reversed(pulses):
+        change_ends.append(next_change)
+        if changed:
+            next_change = tick
+    result = []
+    step = 0
+    for (tick, _, frets, changed), chord_end in zip(pulses, reversed(change_ends)):
+        if not frets:
+            continue
+        if changed or tick % score.bar_ticks == 0:
+            step = 0
+        strings = [string for string, fret in enumerate(frets) if fret >= 0]
+        bass = min(strings, key=lambda string: TUNING[string] + frets[string])
+        others = [string for string in strings if string != bass] or [bass]
+        low, middle, high = others[0], others[len(others) // 2], others[-1]
+        pattern = (bass, low, middle, high, bass, middle, high, low)
+        string = pattern[step % len(pattern)]
+        step += 1
+        end = min(chord_end, tick + score.beat_ticks)
+        if not 0 <= score.audio_time(tick) < duration:
+            continue
+        velocity = 82 if string == bass else 70 if tick % score.beat_ticks == 0 else 65
+        result.append(Pluck(tick, end, string, frets[string], velocity))
+    return result
+
+
+def tablature_bars(score: Score, harmony: Harmony, duration: float) -> dict[int, list[Pluck]]:
+    bars = {}
+    for note in guitar_arpeggio(score, harmony, duration):
+        bars.setdefault(note.tick // score.bar_ticks, []).append(note)
+    return bars

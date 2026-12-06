@@ -120,7 +120,7 @@ def pitch_continuity(audio: np.ndarray, pitch: int, seconds: np.ndarray) -> tupl
 
 
 def continuous_at(audio: np.ndarray, pitch: int, previous_end: float, next_start: float, *,
-                  line_onset: bool = False) -> bool:
+                  line_onset: bool = False, word_onset: bool = False) -> bool:
     if abs(next_start - previous_end) > 0.12:
         return False
     first, last = sorted((previous_end, next_start))
@@ -137,13 +137,17 @@ def continuous_at(audio: np.ndarray, pitch: int, previous_end: float, next_start
     if (reference < 1e-4 or np.median(periodicity[before]) < 0.70
             or np.median(periodicity[after]) < 0.70):
         return False
-    pitch_floor, level_floor = (0.70, 0.4) if line_onset else (0.62, 0.28)
+    pitch_floor, level_floor, attack_ratio = 0.62, 0.28, 2.5
+    if word_onset:
+        pitch_floor, level_floor, attack_ratio = 0.74, 0.52, 1.85
+    elif line_onset:
+        pitch_floor, level_floor, attack_ratio = 0.70, 0.4, 2.05
     voiced = (periodicity >= pitch_floor) & (envelope >= level_floor * reference)
     in_bridge = voiced[bridge]
     if np.any(~in_bridge[:-1] & ~in_bridge[1:]) or np.mean(in_bridge) < 0.8:
         return False
     rises = envelope[1:] / np.maximum(envelope[:-1], 1e-5)
-    return not np.any((rises > (2.05 if line_onset else 2.5)) & bridge[1:])
+    return not np.any((rises > attack_ratio) & bridge[1:])
 
 
 def join_candidate_sustains(candidates: list[Candidate], audio: np.ndarray,
@@ -154,9 +158,9 @@ def join_candidate_sustains(candidates: list[Candidate], audio: np.ndarray,
             previous = joined[-1]
             first, last = previous.end_s, candidate.start_s
             if (previous.pitch == candidate.pitch
-                    and not (lyrics and lyrics.word_near(first, last))
                     and continuous_at(audio, candidate.pitch, first, last,
-                                      line_onset=bool(lyrics and lyrics.line_near(first, last)))):
+                                      line_onset=bool(lyrics and lyrics.line_near(first, last)),
+                                      word_onset=bool(lyrics and lyrics.word_near(first, last)))):
                 previous_duration = previous.end_s - previous.start_s
                 candidate_duration = candidate.end_s - candidate.start_s
                 confidence = (previous_duration * previous.confidence + candidate_duration * candidate.confidence)

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from bapu import __version__
 from bapu.audio import AUDIO_FILTER, AUDIO_SUFFIXES, INSTRUMENTS, RELEASE_SECONDS
+from bapu.guitar import tablature_bars
 from bapu.harmony import key_name, read_tsv
 from bapu.lyrics import read_lyrics
 from bapu.models import ANALYSIS_MODELS, HARMONY_MODELS, SEPARATION_MODELS, cache_dir, selected_models
@@ -57,7 +58,9 @@ QSpinBox, QDoubleSpinBox, QComboBox { min-height: 27px; }
 STEM_PLAYBACK = "分轨混听"
 GUITAR_PLAYBACK = "吉他伴奏"
 DUET_PLAYBACK = "主旋律＋吉他"
-ARRANGEMENT_SOURCES = (GUITAR_PLAYBACK, DUET_PLAYBACK)
+TAB_PLAYBACK = "吉他六线谱"
+TAB_DUET_PLAYBACK = "主旋律＋六线谱"
+ARRANGEMENT_SOURCES = (GUITAR_PLAYBACK, DUET_PLAYBACK, TAB_PLAYBACK, TAB_DUET_PLAYBACK)
 
 
 def label(message: str, style="", wrap=False):
@@ -151,6 +154,7 @@ class Window(QMainWindow):
         export_menu = QMenu(self.export_button)
         export_menu.addAction("导出 MIDI…", lambda: self.export("mid"))
         export_menu.addAction("导出简谱 PDF…", lambda: self.export("pdf"))
+        self.tab_export_action = export_menu.addAction("导出含吉他六线谱的 PDF…", lambda: self.export("pdf", tablature=True))
         self.export_button.setMenu(export_menu)
         for widget in (self.import_button, self.open_button, self.save_button, self.export_button):
             header.addWidget(widget)
@@ -213,6 +217,11 @@ class Window(QMainWindow):
         guitar_menu = QMenu(self.guitar_play)
         guitar_menu.addAction("单独播放吉他伴奏", self.play_guitar)
         self.duet_action = guitar_menu.addAction("播放主旋律＋吉他", lambda: self.play_guitar(melody=True))
+        guitar_menu.addSeparator()
+        guitar_menu.addAction("演奏吉他六线谱", lambda: self.play_guitar(tablature=True))
+        self.tab_duet_action = guitar_menu.addAction(
+            "播放主旋律＋吉他六线谱", lambda: self.play_guitar(melody=True, tablature=True)
+        )
         self.guitar_play.setMenu(guitar_menu)
         play_row.addWidget(self.guitar_play)
         self.instrument = QComboBox()
@@ -282,7 +291,13 @@ class Window(QMainWindow):
         self.follow_score = QCheckBox("谱面跟随播放")
         self.follow_score.setChecked(True)
         self.follow_score.toggled.connect(self.follow_toggled)
-        score_layout.addWidget(self.follow_score)
+        score_options = QHBoxLayout()
+        score_options.addWidget(self.follow_score)
+        self.show_tab = QCheckBox("显示吉他六线谱")
+        self.show_tab.toggled.connect(self.update_tablature)
+        score_options.addWidget(self.show_tab)
+        score_options.addStretch()
+        score_layout.addLayout(score_options)
         self.board = ScoreBoard(self.select_bar)
         score_layout.addWidget(self.board, 1)
         navigation = QHBoxLayout()
@@ -377,7 +392,7 @@ class Window(QMainWindow):
         self.import_button.setEnabled(not self.busy())
         self.open_button.setEnabled(not self.busy())
         self.save_button.setEnabled(bool(self.project))
-        self.export_button.setEnabled(bool(self.score and self.score.notes))
+        self.export_button.setEnabled(bool(self.score and (self.score.notes or self.project.harmony)))
         self.models_button.setEnabled(not self.busy())
         self.separate_button.setEnabled(bool(self.project) and not self.busy())
         self.analyze_button.setEnabled(bool(self.project) and not self.busy())
@@ -417,6 +432,9 @@ class Window(QMainWindow):
         self.full_melody.setEnabled(bool(self.score and self.score.notes))
         self.guitar_play.setVisible(bool(self.score and self.project.harmony))
         self.duet_action.setEnabled(bool(self.score and self.score.notes))
+        self.tab_duet_action.setEnabled(bool(self.score and self.score.notes))
+        self.show_tab.setVisible(bool(self.score and self.project.harmony))
+        self.tab_export_action.setEnabled(bool(self.score and self.project.harmony))
         self.update_timeline()
         self.review_badge.setVisible(bool(self.score))
         if self.score:
@@ -439,7 +457,8 @@ class Window(QMainWindow):
         self.bar_total.setText(f"/ {bars}")
         self.prev.setEnabled(self.bar > 0)
         self.next.setEnabled(self.bar < bars - 1)
-        self.board.set_score(score, bars, self.bar, self.project.harmony)
+        self.board.set_score(score, bars, self.bar, self.project.harmony, duration=self.project.duration,
+                             show_tab=self.show_tab.isChecked())
         self.bar_title.setText(f"第 {self.bar + 1} 小节")
         first = score.audio_time(self.bar * score.bar_ticks)
         last = score.audio_time((self.bar + 1) * score.bar_ticks)
@@ -493,6 +512,11 @@ class Window(QMainWindow):
     def follow_toggled(self, enabled):
         seconds = self.stem_mixer.position if enabled and self.stem_mixer else None
         self.follow_at(seconds)
+
+    def update_tablature(self):
+        if self.score:
+            self.render_bar()
+            self.board.reveal(self.bar)
 
     def follow_at(self, seconds):
         if self.follow_score.isChecked() and self.score:
@@ -1017,7 +1041,8 @@ class Window(QMainWindow):
         elif self.playback_source == "简谱":
             self.play_melody()
         elif self.playback_source in ARRANGEMENT_SOURCES:
-            self.play_guitar(melody=self.playback_source == DUET_PLAYBACK)
+            self.play_guitar(melody=self.playback_source in (DUET_PLAYBACK, TAB_DUET_PLAYBACK),
+                             tablature=self.playback_source in (TAB_PLAYBACK, TAB_DUET_PLAYBACK))
         else:
             self.play_recording()
 
@@ -1142,17 +1167,23 @@ class Window(QMainWindow):
         except (OSError, ValueError, RuntimeError) as exc:
             self.show_error("试听失败", exc)
 
-    def play_guitar(self, checked=False, *, melody=False):
+    def play_guitar(self, checked=False, *, melody=False, tablature=False):
         if not self.score or not self.project.harmony or (melody and not self.score.notes):
             return
         from bapu.audio import render_arrangement
 
         try:
-            source = DUET_PLAYBACK if melody else GUITAR_PLAYBACK
+            if tablature:
+                self.show_tab.setChecked(True)
+                source = TAB_DUET_PLAYBACK if melody else TAB_PLAYBACK
+            else:
+                source = DUET_PLAYBACK if melody else GUITAR_PLAYBACK
             start = self.full_start(source, keep_position=True)
             samples = render_arrangement(self.score, self.project.harmony, self.project.duration,
-                                         start_s=start, program=self.instrument.currentData(), melody=melody)
-            self.play(samples, f"正在播放{source} · 钢弦吉他", start=start)
+                                         start_s=start, program=self.instrument.currentData(), melody=melody,
+                                         tablature=tablature)
+            tone = "钢弦吉他分解和弦" if tablature else "钢弦吉他"
+            self.play(samples, f"正在播放{source} · {tone}", start=start)
             self.follow_at(start)
         except (OSError, ValueError, RuntimeError) as exc:
             self.show_error("试听失败", exc)
@@ -1161,8 +1192,8 @@ class Window(QMainWindow):
         self.settings.setValue("instrument", self.instrument.currentData())
         if self.full_playback is not None and self.playback_source == "简谱":
             self.play_melody()
-        elif self.full_playback is not None and self.playback_source == DUET_PLAYBACK:
-            self.play_guitar(melody=True)
+        elif self.full_playback is not None and self.playback_source in (DUET_PLAYBACK, TAB_DUET_PLAYBACK):
+            self.play_guitar(melody=True, tablature=self.playback_source == TAB_DUET_PLAYBACK)
 
     def play(self, pcm, message, *, start=None):
         import sounddevice as sd
@@ -1296,13 +1327,15 @@ class Window(QMainWindow):
             note = self.visible_notes[rows[0].row()]
             self.commit_edit(replace(self.score, notes=[item for item in self.score.notes if item is not note]))
 
-    def export(self, extension):
-        if not self.score or not self.score.notes:
+    def export(self, extension, *, tablature=False):
+        if not self.score or (not tablature and not self.score.notes) or (tablature and not self.project.harmony):
             return
         formats = {"mid": "MIDI (*.mid)", "pdf": "简谱 PDF (*.pdf)"}
         title = self.project.title
         if self.project.active_track != MIX:
             title += f" · {self.track_label}"
+        if tablature:
+            title += " · 吉他分解六线谱"
         name, _ = QFileDialog.getSaveFileName(self, "导出乐谱", f"{title}.{extension}", formats[extension])
         if not name:
             return
@@ -1313,7 +1346,9 @@ class Window(QMainWindow):
             if extension == "mid":
                 atomic_write(path, lambda file: write_midi(self.score, file, program=self.instrument.currentData()))
             else:
-                write_pdf(self.score, title, self.score.bar_count(self.project.duration), path, harmony=self.project.harmony)
+                tabs = tablature_bars(self.score, self.project.harmony, self.project.duration) if tablature else None
+                write_pdf(self.score, title, self.score.bar_count(self.project.duration), path,
+                          harmony=self.project.harmony, tabs=tabs)
             self.status.setText(f"已导出 · {path.name}")
         except (OSError, ValueError) as exc:
             self.show_error("导出失败", exc)
