@@ -7,12 +7,33 @@ import unittest
 from unittest.mock import patch
 
 from bapu import models
+from bapu.guitar import TUNING, finger_groups, guitar_voicing
 from bapu.harmony import read_tsv
 from bapu.project import MIX, Project, Track, load, save
 from bapu.score import Candidate, GRID, Note, Score, TPQ, make_grid, quantize, select_melody, write_midi
 
 
 class ScoreTests(unittest.TestCase):
+    def test_guitar_diagrams_use_the_named_chord_and_slash_bass(self):
+        cases = {
+            "Bb": ({10, 2, 5}, 10),
+            "F/A": ({5, 9, 0}, 9),
+            "Bb/D": ({10, 2, 5}, 2),
+            "Em7b5": ({4, 7, 10, 2}, 4),
+            "Eb/F": ({3, 7, 10, 5}, 5),
+            "D7/F#": ({2, 6, 9, 0}, 6),
+        }
+        for symbol, (tones, bass) in cases.items():
+            with self.subTest(symbol=symbol):
+                frets = guitar_voicing(symbol)
+                self.assertIsNotNone(frets)
+                pitches = [pitch + fret for pitch, fret in zip(TUNING, frets) if fret >= 0]
+                self.assertEqual({pitch % 12 for pitch in pitches}, tones)
+                self.assertEqual(min(pitches) % 12, bass)
+                self.assertLessEqual(len(finger_groups(frets)), 4)
+        self.assertIn((1, 1, 5), finger_groups(guitar_voicing("Bb")))
+        self.assertIsNone(guitar_voicing("N.C."))
+
     def test_detected_grid_preserves_beat_timing(self):
         grid = make_grid([0.12, 0.64, 1.20, 1.75, 2.28, 2.80, 3.34], [0.12, 1.75, 3.34])
         self.assertEqual(grid.numerator, 3)

@@ -6,10 +6,11 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from PySide6.QtCore import QRectF, QSize, Qt
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPageLayout, QPageSize, QPainter, QPainterPath, QPdfWriter, QPen
 from PySide6.QtWidgets import QAbstractScrollArea
 
+from bapu.guitar import finger_groups, guitar_voicing
 from bapu.harmony import Harmony, key_name
 from bapu.score import GRID, Score, TPQ
 
@@ -20,7 +21,7 @@ LENGTHS = (TPQ * 4, TPQ * 3, TPQ * 2, TPQ * 3 // 2, TPQ, TPQ * 3 // 4, TPQ // 2,
 INK = QColor("#1e293b")
 MUTED = QColor("#526177")
 ACCENT = QColor("#304d9b")
-HARMONY_HEIGHT = 38
+HARMONY_HEIGHT = 86
 
 
 @dataclass(frozen=True)
@@ -87,18 +88,82 @@ def measure_chords(harmony: Harmony, score: Score, bar: int) -> list[tuple[float
     return labels
 
 
-def draw_chords(painter, labels, x_at):
-    painter.setFont(notation_font(15, QFont.Weight.DemiBold))
-    metrics = QFontMetricsF(painter.font())
-    right_edges = [5.0, 5.0]
-    painter.setPen(ACCENT)
-    for tick, chord in labels:
-        width = metrics.horizontalAdvance(chord) + 5
-        x = min(394 - width, x_at(tick) - 2)
-        line = 1 if x < right_edges[0] else 0
-        x = min(394 - width, max(x, right_edges[line]))
-        painter.drawText(QRectF(x, 24 + line * 17, width, 17), Qt.AlignmentFlag.AlignVCenter, chord)
-        right_edges[line] = x + width + 2
+def draw_fretboard(painter: QPainter, frets: tuple[int, ...]) -> None:
+    first = 1 if max(frets) <= 4 else min(fret for fret in frets if fret > 0)
+    left, top = -18.0, 28.0
+    string_spacing, fret_spacing = 7.2, 9.5
+    right = left + 5 * string_spacing
+    bottom = top + 4 * fret_spacing
+    painter.setPen(QPen(MUTED, 0.85))
+    for string in range(6):
+        x = left + string * string_spacing
+        painter.drawLine(QPointF(x, top), QPointF(x, bottom))
+    for fret in range(5):
+        painter.setPen(QPen(INK if fret == 0 and first == 1 else MUTED, 2 if fret == 0 and first == 1 else 0.8))
+        y = top + fret * fret_spacing
+        painter.drawLine(QPointF(left, y), QPointF(right, y))
+    if first > 1:
+        painter.setFont(notation_font(9))
+        painter.setPen(MUTED)
+        painter.drawText(QRectF(left - 17, top, 14, 10), Qt.AlignmentFlag.AlignRight, str(first))
+
+    painter.setPen(QPen(INK, 1))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    for string, fret in enumerate(frets):
+        x = left + string * string_spacing
+        if fret == 0:
+            painter.drawEllipse(QPointF(x, top - 6), 2.1, 2.1)
+        elif fret < 0:
+            painter.drawLine(QPointF(x - 2, top - 8), QPointF(x + 2, top - 4))
+            painter.drawLine(QPointF(x - 2, top - 4), QPointF(x + 2, top - 8))
+
+    painter.setBrush(ACCENT)
+    for fret, low, high in finger_groups(frets):
+        x = left + low * string_spacing
+        y = top + (fret - first + 0.5) * fret_spacing
+        if low == high:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QPointF(x, y), 2.7, 2.7)
+        else:
+            painter.setPen(QPen(ACCENT, 5.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawLine(QPointF(x, y), QPointF(left + high * string_spacing, y))
+
+
+def draw_chords(painter: QPainter, labels, x_at) -> None:
+    if not labels:
+        return
+    font = notation_font(15, QFont.Weight.DemiBold)
+    metrics = QFontMetricsF(font)
+    widths = [max(65.0, metrics.horizontalAdvance(chord) + 8) for _, chord in labels]
+    remaining = sum(widths)
+    scale = min(1.0, 382 / remaining)
+    left = 9.0
+    for (tick, chord), width in zip(labels, widths):
+        onset = x_at(tick)
+        cell = width * scale
+        x = min(391 - remaining * scale, max(left, onset - cell / 2))
+        center = x + cell / 2
+        remaining -= width
+        left = x + cell
+        painter.save()
+        painter.translate(center, 24)
+        painter.scale(scale, scale)
+        painter.setFont(font)
+        painter.setPen(ACCENT)
+        painter.drawText(QRectF(-width / 2, 0, width, 16), Qt.AlignmentFlag.AlignCenter, chord)
+        if chord != "N.C.":
+            frets = guitar_voicing(chord)
+            if frets:
+                draw_fretboard(painter, frets)
+            else:
+                painter.setFont(notation_font(10))
+                painter.setPen(MUTED)
+                painter.drawText(QRectF(-width / 2, 26, width, 16), Qt.AlignmentFlag.AlignCenter, "暂无指法")
+        painter.restore()
+        # Keep the onset exact even when adjacent diagrams need extra space.
+        painter.setPen(QPen(QColor("#a7b9d8"), 0.8))
+        painter.drawLine(QPointF(center, 92), QPointF(onset, 100))
+        painter.drawLine(QPointF(onset, 100), QPointF(onset, 105))
 
 
 def draw_measure(painter: QPainter, rect: QRectF, score: Score, bar: int, selected=False, show_edits=False, *,
@@ -214,7 +279,7 @@ def write_pdf(score: Score, title: str, bars: int, path: Path, *, harmony: Harmo
             page = writer.pageLayout().paintRectPixels(144)
             scale = page.width() / 550
             page_height = page.height() / scale
-            row_height = 93 if harmony else 69
+            row_height = round((102 + HARMONY_HEIGHT) * 271 / 400) + 5 if harmony else 69
             rows = int((page_height - 96) / row_height)
             per_page = 2 * rows
             for start in range(0, bars, per_page):
