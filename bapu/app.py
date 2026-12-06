@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 from pathlib import Path
+import shutil
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -19,10 +20,11 @@ from PySide6.QtWidgets import (
 )
 
 from bapu import __version__
-from bapu.models import MODELS, cache_dir
+from bapu.models import ANALYSIS_MODELS, SEPARATION_MODELS, cache_dir, selected_models
 from bapu.notation import KEY_NAMES, PITCH_NAMES, ScoreBoard, write_pdf
-from bapu.project import Project, atomic_write, load, save, score_from_dict
+from bapu.project import MIX, TRACK_LABELS, Project, Track, atomic_write, load, save, score_from_dict
 from bapu.score import GRID, Note, Score, write_midi
+from bapu.separation import MODES
 
 STYLE = """
 QMainWindow, QWidget#workspace { background: #f5f7fa; color: #1e293b; }
@@ -90,12 +92,12 @@ class Window(QMainWindow):
         self.settings = QSettings("Bapu", "Bapu")
         self.model_paths = self.settings.value("model_paths", [], type=list)
         self.models = {}
-        self.model_action = None
         self.project: Project | None = None
         self.dirty = False
         self.bar = 0
         self.process: QProcess | None = None
         self.temporary: TemporaryDirectory | None = None
+        self.track_workspace: TemporaryDirectory | None = None
         self.job_kind = ""
         self.job_done = None
         self.cancelled = False
@@ -112,7 +114,11 @@ class Window(QMainWindow):
 
     @property
     def score(self) -> Score | None:
-        return self.project.score if self.project else None
+        return self.project.active_score if self.project else None
+
+    @property
+    def track_label(self) -> str:
+        return TRACK_LABELS[self.project.active_track if self.project else MIX]
 
     def setup_ui(self):
         workspace = QWidget(objectName="workspace")
@@ -137,7 +143,8 @@ class Window(QMainWindow):
         self.export_button.setMenu(export_menu)
         for widget in (self.import_button, self.open_button, self.save_button, self.export_button):
             header.addWidget(widget)
-        header.addWidget(button("模型", self.model_dialog))
+        self.models_button = button("模型", lambda: self.scan_models(self.model_dialog, model_ids=None))
+        header.addWidget(self.models_button)
         outer.addWidget(top)
 
         self.content = QStackedWidget()
@@ -163,11 +170,18 @@ class Window(QMainWindow):
         title_row.addWidget(self.file_title, 1)
         self.review_badge = label("待校对", "draft")
         title_row.addWidget(self.review_badge)
+        self.separate_button = button("分轨…", self.start_separation)
+        title_row.addWidget(self.separate_button)
         self.analyze_button = button("分析旋律与节拍", self.start_analysis, True)
         title_row.addWidget(self.analyze_button)
         editor_layout.addLayout(title_row)
 
         play_row = QHBoxLayout()
+        play_row.addWidget(label("音轨"))
+        self.tracks = QComboBox()
+        self.tracks.setAccessibleName("当前音轨")
+        self.tracks.currentIndexChanged.connect(self.select_track)
+        play_row.addWidget(self.tracks)
         self.full_play = button("播放全曲原音", self.play_recording)
         play_row.addWidget(self.full_play)
         self.full_melody = button("播放全曲简谱", self.play_melody)
@@ -299,8 +313,11 @@ class Window(QMainWindow):
         self.open_button.setEnabled(not self.busy())
         self.save_button.setEnabled(bool(self.project))
         self.export_button.setEnabled(bool(self.score and self.score.notes))
+        self.models_button.setEnabled(not self.busy())
+        self.separate_button.setEnabled(bool(self.project) and not self.busy())
         self.analyze_button.setEnabled(bool(self.project) and not self.busy())
-        editing = self.job_kind != "analyze" or not self.busy()
+        self.tracks.setEnabled(not self.busy())
+        editing = self.job_kind not in ("analyze", "separate") or not self.busy()
         self.notes.setEnabled(editing)
         self.verified.setEnabled(editing)
         self.settings_button.setEnabled(editing)
@@ -309,13 +326,25 @@ class Window(QMainWindow):
         self.cancel.setVisible(self.busy())
         self.progress.setVisible(self.busy())
         self.stop_button.setEnabled(self.playing)
-        self.model_status.setText(f"模型 {len(self.models)} / {len(MODELS)}")
+        self.model_status.setText(f"分析模型 {sum(name in self.models for name in ANALYSIS_MODELS)} / {len(ANALYSIS_MODELS)}")
         title = self.project.title if self.project else ""
         self.setWindowTitle(("• " if self.dirty else "") + (title + "  ·  " if title else "") + "扒谱 Bapu")
         if not self.project:
             return
         self.file_title.setText(title)
         self.file_title.setToolTip(title)
+        names = (MIX, *self.project.tracks)
+        self.tracks.blockSignals(True)
+        if tuple(self.tracks.itemData(i) for i in range(self.tracks.count())) != names:
+            self.tracks.clear()
+            for name in names:
+                self.tracks.addItem(TRACK_LABELS[name], name)
+        self.tracks.setCurrentIndex(self.tracks.findData(self.project.active_track))
+        self.tracks.blockSignals(False)
+        original = self.project.active_track == MIX
+        self.analyze_button.setText("分析旋律与节拍" if original else "生成音轨简谱")
+        self.full_play.setText("播放全曲原音" if original else "播放全曲音轨")
+        self.bar_original.setText("试听本节原音" if original else "试听本节音轨")
         self.full_melody.setEnabled(bool(self.score and self.score.notes))
         self.update_timeline()
         self.review_badge.setVisible(bool(self.score))
@@ -341,8 +370,8 @@ class Window(QMainWindow):
         self.bar_title.setText(f"第 {self.bar + 1} 小节")
         first = score.audio_time(self.bar * score.bar_ticks)
         last = score.audio_time((self.bar + 1) * score.bar_ticks)
-        self.bar_times.setText(f"原音 {max(0, first):.2f}–{min(max(0, last), self.project.duration):.2f} 秒"
-                               if last > 0 and first < self.project.duration else "此小节在原音范围之外")
+        self.bar_times.setText(f"{self.track_label} {max(0, first):.2f}–{min(max(0, last), self.project.duration):.2f} 秒"
+                               if last > 0 and first < self.project.duration else "此小节在音轨范围之外")
         self.bar_original.setEnabled(last > 0 and first < self.project.duration)
         self.visible_notes = score.notes_in_bar(self.bar)
         self.bar_melody.setEnabled(bool(self.visible_notes))
@@ -356,7 +385,7 @@ class Window(QMainWindow):
                                             f"{note.length / score.beat_ticks:g}", source)):
                 item = QTableWidgetItem(text)
                 if note.source_start is not None:
-                    item.setToolTip(f"原音 {note.source_start:.2f}–{note.source_end:.2f} 秒")
+                    item.setToolTip(f"{self.track_label} {note.source_start:.2f}–{note.source_end:.2f} 秒")
                 self.notes.setItem(index, column, item)
         if 0 <= selected < len(self.visible_notes):
             self.notes.selectRow(selected)
@@ -401,18 +430,20 @@ class Window(QMainWindow):
         process.start(sys.executable, [*running_module, "--bapu-job", str(request)])
         self.refresh()
 
-    def scan_models(self, after=None):
+    def scan_models(self, after=None, *, model_ids=ANALYSIS_MODELS):
         if self.busy():
             return
 
         def ready(result):
-            self.models = result
-            self.status.setText("已找到并校验本机模型" if len(result) == len(MODELS) else "模型可从本机共用或按需下载。")
+            for model in selected_models(model_ids):
+                self.models.pop(model.id, None)
+            self.models.update(result)
+            self.status.setText("本机模型已扫描，可使用已有模型或按需下载。")
             self.refresh()
             if after:
                 after()
 
-        self.launch("models", ready, cache=str(cache_dir()), paths=self.model_paths)
+        self.launch("models", ready, cache=str(cache_dir()), paths=self.model_paths, model_ids=model_ids)
 
     def process_error(self, code):
         if code == QProcess.ProcessError.FailedToStart:
@@ -450,19 +481,23 @@ class Window(QMainWindow):
         if not self.process:
             return
         data = self.job_status()
-        process, callback = self.process, self.job_done
+        process, callback, staging = self.process, self.job_done, self.temporary
         diagnostic = bytes(process.readAllStandardError()).decode(errors="replace").strip()
         self.process = self.job_done = None
-        self.temporary.cleanup()
         self.temporary = None
         process.deleteLater()
-        if self.cancelled:
-            self.status.setText("已取消任务")
-        elif exit_code == 0 and "result" in data:
-            callback(data["result"])
-        else:
-            detail = data.get("error", diagnostic[-650:] or "后台进程意外退出")
-            self.show_error("任务失败", detail)
+        try:
+            if self.cancelled:
+                self.status.setText("已取消任务")
+            elif exit_code == 0 and "result" in data:
+                callback(data["result"])
+            else:
+                detail = data.get("error", diagnostic[-650:] or "后台进程意外退出")
+                self.show_error("任务失败", detail)
+        except (OSError, ValueError) as exc:
+            self.show_error("无法读取任务结果", exc)
+        finally:
+            staging.cleanup()
         self.refresh()
 
     def cancel_job(self):
@@ -476,7 +511,7 @@ class Window(QMainWindow):
         box.setTextFormat(Qt.TextFormat.PlainText)
         box.exec()
 
-    def model_dialog(self, after=None):
+    def model_dialog(self, after=None, *, model_ids=None):
         if self.busy():
             self.status.setText("任务执行中，结束后可管理模型。")
             return
@@ -486,11 +521,17 @@ class Window(QMainWindow):
         layout = QVBoxLayout(dialog)
         layout.addWidget(label("本机模型", "section"))
         layout.addWidget(label("软件会自动查找本机权重。也可指定文件或目录，共用原位置的模型。", "quiet", True))
-        for model in MODELS:
+        pending = []
+        for model in selected_models(model_ids):
             path = self.models.get(model.id)
             status = "可用" if path else "缺失"
             mb = model.size / 1_000_000
-            layout.addWidget(label(f"{model.name} · {status} · {mb:.1f} MB"))
+            row = QHBoxLayout()
+            row.addWidget(label(f"{model.name} · {status} · {mb:.1f} MB"), 1)
+            if not path:
+                row.addWidget(button("下载安装", lambda _checked=False, model_id=model.id:
+                                     (pending.append((model_id,)), dialog.accept()), True))
+            layout.addLayout(row)
             layout.addWidget(label(f"{model.purpose} · {model.license}", "quiet"))
             if path:
                 layout.addWidget(label(path, "quiet", True))
@@ -498,51 +539,45 @@ class Window(QMainWindow):
                 link = QLabel(f'<a href="{model.source}">上游来源</a>')
                 link.setOpenExternalLinks(True)
                 layout.addWidget(link)
-        layout.addWidget(label("下载仅获取缺失权重。安装后可离线分析 MP3。", "quiet", True))
         actions = QHBoxLayout()
-        pending = []
 
         def choose(directory):
             path = (QFileDialog.getExistingDirectory(dialog, "选择现有模型目录") if directory else
-                    QFileDialog.getOpenFileName(dialog, "选择已有模型", "", "模型权重 (*.onnx *.ckpt);;所有文件 (*)")[0])
+                    QFileDialog.getOpenFileName(dialog, "选择已有模型", "", "模型权重 (*.onnx *.ckpt *.th);;所有文件 (*)")[0])
             if path:
                 pending.append(path)
                 dialog.accept()
-
-        def download():
-            pending.append(None)
-            dialog.accept()
 
         actions.addWidget(button("选择文件", lambda: choose(False)))
         actions.addWidget(button("选择目录", lambda: choose(True)))
         if self.model_paths:
             actions.addWidget(button("清除手动位置", lambda: (pending.append(False), dialog.accept())))
         actions.addStretch()
-        actions.addWidget(button("下载缺失模型", download, True))
         actions.addWidget(button("关闭", dialog.reject))
         layout.addLayout(actions)
         dialog.exec()
         if not pending:
             return
         selected = pending[0]
-        if selected is None:
+
+        def continue_setup():
+            required = {model.id for model in selected_models(model_ids)}
+            if after and required <= self.models.keys():
+                after()
+            else:
+                self.model_dialog(after, model_ids=model_ids)
+
+        if isinstance(selected, tuple):
             def downloaded(result):
-                self.models = result
-                self.status.setText("本机模型已就绪")
-                if after:
-                    after()
-            self.launch("download", downloaded, cache=str(cache_dir()), paths=self.model_paths)
+                self.models.update(result)
+                self.status.setText("模型已安装")
+                continue_setup()
+
+            self.launch("download", downloaded, cache=str(cache_dir()), paths=self.model_paths, model_ids=selected)
         else:
             self.model_paths = list(dict.fromkeys([selected, *self.model_paths])) if selected else []
             self.settings.setValue("model_paths", self.model_paths)
-
-            def scanned():
-                if after and len(self.models) == len(MODELS):
-                    after()
-                else:
-                    self.model_dialog(after)
-
-            self.scan_models(scanned)
+            self.scan_models(continue_setup, model_ids=model_ids)
 
     def confirm_leave(self):
         if not self.dirty:
@@ -587,9 +622,10 @@ class Window(QMainWindow):
 
     def set_project(self, project, dirty):
         self.stop_audio()
+        self.clear_track_workspace()
         self.project, self.dirty = project, dirty
         self.bar = 0
-        self.playback_source = "原音"
+        self.playback_source = self.track_label
         self.seek.setValue(0)
         self.refresh()
         self.board.reveal(0)
@@ -605,6 +641,7 @@ class Window(QMainWindow):
             path = Path(name).with_suffix(".bapu")
         try:
             save(self.project, path)
+            self.clear_track_workspace()
             self.dirty = False
             self.status.setText(f"已保存 · {path.name}")
             self.refresh()
@@ -612,6 +649,90 @@ class Window(QMainWindow):
         except (OSError, ValueError) as exc:
             self.show_error("保存失败", exc)
             return False
+
+    def clear_track_workspace(self):
+        if self.track_workspace:
+            self.track_workspace.cleanup()
+            self.track_workspace = None
+
+    def start_separation(self):
+        if self.project and not self.busy():
+            self.scan_models(self.choose_separation, model_ids=SEPARATION_MODELS)
+
+    def choose_separation(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("分轨")
+        layout = QVBoxLayout(dialog)
+        options = QComboBox()
+        options.setAccessibleName("分轨方式")
+        default = None
+        for mode_id, mode in MODES.items():
+            available = mode.model_id in self.models
+            options.addItem(f"{mode.title} · {'本机可用' if available else '可下载安装'}", mode_id)
+            if available and default is None:
+                default = options.count() - 1
+        if default is not None:
+            options.setCurrentIndex(default)
+        layout.addWidget(label("分轨方式", "section"))
+        layout.addWidget(options)
+        controls = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        ok = controls.button(QDialogButtonBox.StandardButton.Ok)
+
+        def update_action():
+            available = MODES[options.currentData()].model_id in self.models
+            ok.setText("开始分轨" if available else "安装或指定模型…")
+
+        options.currentIndexChanged.connect(update_action)
+        update_action()
+        controls.accepted.connect(dialog.accept)
+        controls.rejected.connect(dialog.reject)
+        layout.addWidget(controls)
+        if dialog.exec():
+            mode_id = options.currentData()
+            model_id = MODES[mode_id].model_id
+            if model_id in self.models:
+                self.run_separation(mode_id)
+            else:
+                self.model_dialog(lambda: self.run_separation(mode_id), model_ids=(model_id,))
+
+    def run_separation(self, mode_id):
+        if self.project.tracks and any(track.score for track in self.project.tracks.values()):
+            if QMessageBox.question(
+                self, "重新分轨", "分轨成功后将替换现有分轨和对应的简谱。是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+            ) != QMessageBox.StandardButton.Yes:
+                return
+        mode = MODES[mode_id]
+
+        def separated(result):
+            if tuple(result) != mode.tracks:
+                raise ValueError("分轨结果与所选方式不符")
+            workspace = TemporaryDirectory(prefix=".bapu-tracks-")
+            target = Path(workspace.name) / "stems"
+            shutil.move(Path(result[mode.tracks[0]]).parent, target)
+            self.clear_track_workspace()
+            self.track_workspace = workspace
+            self.project.tracks = {name: Track(target / Path(result[name]).name) for name in mode.tracks}
+            self.select_track_by_name(mode.tracks[0])
+            self.dirty = True
+            self.status.setText(f"已分离 {len(mode.tracks)} 条音轨。可试听或生成音轨简谱。")
+
+        self.launch("separate", separated, audio=str(self.project.audio), mode=mode_id, weight=self.models[mode.model_id])
+
+    def select_track(self, index):
+        name = self.tracks.itemData(index)
+        if self.project and name and name != self.project.active_track and not self.busy():
+            self.select_track_by_name(name)
+
+    def select_track_by_name(self, name):
+        self.stop_audio()
+        self.project.active_track = name
+        self.playback_source = self.track_label
+        self.bar = 0
+        self.seek.setValue(0)
+        self.notes.clearSelection()
+        self.refresh()
+        self.board.reveal(0)
 
     def start_analysis(self):
         if not self.project or self.busy():
@@ -623,26 +744,27 @@ class Window(QMainWindow):
             return
 
         def analyze_when_ready():
-            if len(self.models) < len(MODELS):
-                self.model_dialog(analyze_when_ready)
+            if not set(ANALYSIS_MODELS) <= self.models.keys():
+                self.model_dialog(analyze_when_ready, model_ids=ANALYSIS_MODELS)
                 return
 
             def analyzed(result):
                 self.stop_audio()
-                self.project.score = score_from_dict(result)
+                self.project.active_score = score_from_dict(result)
                 self.bar = 0
                 self.dirty = True
                 self.status.setText(f"已生成 {len(self.score.notes)} 个主旋律音符，待校对。")
                 self.refresh()
                 self.board.reveal(0)
 
-            self.launch("analyze", analyzed, audio=str(self.project.audio), weights=self.models)
+            rhythm = None if self.project.active_track == MIX else str(self.project.audio)
+            self.launch("analyze", analyzed, audio=str(self.project.active_audio), weights=self.models, rhythm_audio=rhythm)
 
         self.scan_models(analyze_when_ready)
 
     def make_blank(self):
         if self.project and self.score is None and not self.busy():
-            self.project.score = Score()
+            self.project.active_score = Score()
             self.dirty = True
             self.refresh()
 
@@ -653,7 +775,7 @@ class Window(QMainWindow):
 
     def update_timeline(self):
         if self.playback_source == "简谱" and not (self.score and self.score.notes):
-            self.playback_source = "原音"
+            self.playback_source = self.track_label
             self.seek.setValue(0)
         self.seek.setRange(0, round(self.playback_duration() * 10))
         self.seek_changed(self.seek.value())
@@ -691,10 +813,10 @@ class Window(QMainWindow):
             if bar_only and self.score:
                 start = self.score.audio_time(self.bar * self.score.bar_ticks)
                 end = self.score.audio_time((self.bar + 1) * self.score.bar_ticks)
-                self.play(read_segment(self.project.audio, start, end), f"正在试听第 {self.bar + 1} 小节原音")
+                self.play(read_segment(self.project.active_audio, start, end), f"正在试听第 {self.bar + 1} 小节{self.track_label}")
             else:
-                start = self.full_start("原音")
-                self.play(read_segment(self.project.audio, start, None), "正在播放全曲原音", start=start)
+                start = self.full_start(self.track_label)
+                self.play(read_segment(self.project.active_audio, start, None), f"正在播放全曲{self.track_label}", start=start)
         except (OSError, ValueError, RuntimeError) as exc:
             self.show_error("试听失败", exc)
 
@@ -751,7 +873,7 @@ class Window(QMainWindow):
             self.show_error("无法应用修改", exc)
             return False
         self.stop_audio()
-        self.project.score = replace(updated, verified=False)
+        self.project.active_score = replace(updated, verified=False)
         self.dirty = True
         self.refresh()
         return True
@@ -841,7 +963,10 @@ class Window(QMainWindow):
         if not self.score or not self.score.notes:
             return
         formats = {"mid": "MIDI (*.mid)", "pdf": "简谱 PDF (*.pdf)"}
-        name, _ = QFileDialog.getSaveFileName(self, "导出乐谱", f"{self.project.title}.{extension}", formats[extension])
+        title = self.project.title
+        if self.project.active_track != MIX:
+            title += f" · {self.track_label}"
+        name, _ = QFileDialog.getSaveFileName(self, "导出乐谱", f"{title}.{extension}", formats[extension])
         if not name:
             return
         path = Path(name)
@@ -851,7 +976,7 @@ class Window(QMainWindow):
             if extension == "mid":
                 atomic_write(path, lambda file: write_midi(self.score, file))
             else:
-                write_pdf(self.score, self.project.title, self.score.bar_count(self.project.duration), path)
+                write_pdf(self.score, title, self.score.bar_count(self.project.duration), path)
             self.status.setText(f"已导出 · {path.name}")
         except (OSError, ValueError) as exc:
             self.show_error("导出失败", exc)
@@ -881,6 +1006,7 @@ class Window(QMainWindow):
                 self.cancel_job()
                 if self.process:
                     self.process.waitForFinished(3000)
+            self.clear_track_workspace()
             event.accept()
         else:
             event.ignore()

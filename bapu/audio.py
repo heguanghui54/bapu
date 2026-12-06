@@ -12,23 +12,28 @@ class AudioError(ValueError):
     pass
 
 
-def open_mp3(path: Path) -> sf.SoundFile:
-    if path.suffix.lower() != ".mp3":
-        raise AudioError("请选择扩展名为 .mp3 的音频")
+def open_audio(path: Path) -> sf.SoundFile:
+    extension = path.suffix.lower()
+    formats = {".mp3": ("MPEG", "MP3"), ".flac": ("FLAC",)}
+    if extension not in formats:
+        raise AudioError("请选择 MP3 或项目里的 FLAC 音轨")
+    label = extension[1:].upper()
     if path.stat().st_size == 0:
-        raise AudioError("MP3 文件为空（0 字节）")
+        raise AudioError(f"{label} 文件为空（0 字节）")
     try:
         stream = sf.SoundFile(path)
     except sf.LibsndfileError as exc:
-        raise AudioError(f"MP3 无法解码，文件可能损坏或缺少音频帧（{exc.error_string}）") from exc
-    if stream.format not in ("MPEG", "MP3") or stream.frames < 1:
+        raise AudioError(f"{label} 无法解码，文件可能损坏或缺少音频帧（{exc.error_string}）") from exc
+    if stream.format not in formats[extension] or stream.frames < 1:
         stream.close()
-        raise AudioError("文件没有可读的 MP3 音频帧")
+        raise AudioError(f"文件没有可读的 {label} 音频帧")
     return stream
 
 
 def probe(path: Path) -> float:
-    with open_mp3(path) as stream:
+    if path.suffix.lower() != ".mp3":
+        raise AudioError("请选择扩展名为 .mp3 的音频")
+    with open_audio(path) as stream:
         for samples in stream.blocks(blocksize=65536, dtype="float32"):
             if samples.size and np.max(np.abs(samples)) >= 1e-4:
                 return stream.frames / stream.samplerate
@@ -36,16 +41,18 @@ def probe(path: Path) -> float:
 
 
 def decode(path: Path) -> tuple[np.ndarray, int]:
-    with open_mp3(path) as stream:
+    with open_audio(path) as stream:
         rate = stream.samplerate
         samples = stream.read(dtype="float32", always_2d=True)
     if samples.size == 0 or np.max(np.abs(samples)) < 1e-4:
-        raise AudioError("MP3 没有可分析的声音，录音为空白或几乎静音")
+        raise AudioError("音轨没有可分析的声音，录音为空白或几乎静音")
+    if not np.isfinite(samples).all():
+        raise AudioError("音轨含有无效采样")
     return samples, rate
 
 
 def read_segment(path: Path, start_s: float, end_s: float | None) -> tuple[np.ndarray, int]:
-    with open_mp3(path) as stream:
+    with open_audio(path) as stream:
         rate = stream.samplerate
         if start_s >= stream.frames / rate or (end_s is not None and end_s <= 0):
             raise AudioError("这个小节位于原音范围之外")

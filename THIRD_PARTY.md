@@ -9,7 +9,9 @@
 | sounddevice 0.5.5 / PortAudio | 音频输出 | MIT · [sounddevice](https://github.com/spatialaudio/python-sounddevice) · [PortAudio](https://github.com/PortAudio/portaudio) |
 | ONNX Runtime | 加载 Basic Pitch ONNX 权重 | MIT · [ONNX Runtime](https://github.com/microsoft/onnxruntime/tree/v1.22.1) |
 | Beat This! / PyTorch / TorchAudio | 拍点与小节首拍 | MIT / BSD-3-Clause / BSD-2-Clause · [Beat This!](https://github.com/CPJKU/beat_this/tree/v1.1.0) · [PyTorch](https://github.com/pytorch/pytorch/tree/v2.8.0) · [TorchAudio](https://github.com/pytorch/audio/tree/v2.8.0) |
+| Demucs 4.0.1 | 六轨分离 | MIT · [Demucs](https://github.com/facebookresearch/demucs/tree/v4.0.1) |
+| Music Source Separation Training | MelBandRoFormer 模型定义及注意力实现 | MIT · [内附许可](licenses/MUSIC-SOURCE-SEPARATION-TRAINING-MIT.txt) · [固定版本](https://github.com/ZFTurbo/Music-Source-Separation-Training/tree/84b1eac0887756b4f1a9d7a1ff49105939749ed2/models/bs_roformer) |
 | NumPy / Mido / soxr | 数值运算、MIDI 与重采样 | [NumPy](https://github.com/numpy/numpy) · [Mido](https://github.com/mido/mido) · [python-soxr](https://github.com/dofuuz/python-soxr) · [libsoxr](https://sourceforge.net/projects/soxr/) |
 | CPython / PyInstaller | 打包运行时 | [Python 许可证](https://docs.python.org/3/license.html) · [PyInstaller 许可证及例外](https://pyinstaller.org/en/stable/license.html) |
 
-软件单独准备 Basic Pitch 和 Beat This! 权重。确切的文件、来源、大小、许可和校验值见[模型清单](bapu/models.json)。SheetSage2 与 MERT-v2-FullSong 模型卡标注 CC BY-NC 4.0，实施方案将其用于非商业对照评估。[SheetSage2](https://huggingface.co/m-a-p/SheetSage2) · [MERT-v2-FullSong](https://huggingface.co/m-a-p/MERT-v2-FullSong)
+软件单独准备分析和分轨权重。确切的文件、来源、大小、许可和校验值见[模型清单](bapu/models.json)。SheetSage2 与 MERT-v2-FullSong 模型卡标注 CC BY-NC 4.0，实施方案将其用于非商业对照评估。[SheetSage2](https://huggingface.co/m-a-p/SheetSage2) · [MERT-v2-FullSong](https://huggingface.co/m-a-p/MERT-v2-FullSong)

@@ -36,15 +36,24 @@ def run_job(request_path: Path) -> int:
 
             report(0, "正在查找并校验本机模型")
             cache = Path(request["cache"])
+            model_ids = request.get("model_ids")
             if kind == "models":
-                result = find_models(request["paths"], cache)
+                result = find_models(request["paths"], cache, model_ids)
             else:
-                result = prepare_models(request["paths"], cache, request_path.parent, report)
+                result = prepare_models(request["paths"], cache, request_path.parent, report, model_ids)
+        elif kind == "separate":
+            from bapu.separation import separate
+
+            report(0, "正在验证分轨模型")
+            result = separate(Path(request["audio"]), request["mode"], Path(request["weight"]),
+                              request_path.parent / "stems", report)
         elif kind == "analyze":
             from bapu.analysis import analyze
 
             report(0, "正在验证分析模型")
-            result = asdict(analyze(Path(request["audio"]), request["weights"], report))
+            rhythm = request.get("rhythm_audio")
+            result = asdict(analyze(Path(request["audio"]), request["weights"], report,
+                                    rhythm_audio=Path(rhythm) if rhythm else None))
         else:
             raise ValueError(f"未知任务：{kind}")
         write_status({"progress": 100, "result": result})

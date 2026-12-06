@@ -1,4 +1,4 @@
-"""Check that a packaged desktop worker can decode and analyze a fixture."""
+"""Check that a packaged desktop worker can decode, separate and analyze a fixture."""
 
 import json
 from pathlib import Path
@@ -9,8 +9,9 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import soundfile as sf
 
-from bapu.models import cache_dir, prepare_models
+from bapu.models import ANALYSIS_MODELS, cache_dir, prepare_models
 from bapu.project import score_from_dict
+from bapu.separation import DEMUCS_TRACKS, SAMPLE_RATE
 
 
 def main():
@@ -40,11 +41,17 @@ def main():
         cache = cache_dir()
         cache.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=cache) as staging:
-            weights = prepare_models([], cache, Path(staging), lambda *_: None)
+            weights = prepare_models([], cache, Path(staging), lambda *_: None, (*ANALYSIS_MODELS, "demucs"))
         score = score_from_dict(job("analyze", audio=str(audio), weights=weights))
         assert score.notes and any(note.pitch == 69 for note in score.notes), score
         assert not score.verified
-        print(f"Packaged worker decoded {duration:.2f} s and produced {len(score.notes)} notes")
+        stems = job("separate", audio=str(audio), mode="six", weight=weights["demucs"])
+        assert tuple(stems) == DEMUCS_TRACKS, stems
+        for path in stems.values():
+            info = sf.info(path)
+            assert info.format == "FLAC" and info.samplerate == SAMPLE_RATE
+            assert info.channels == 2 and abs(info.duration - duration) < 0.01
+        print(f"Packaged worker decoded {duration:.2f} s, produced {len(score.notes)} notes and separated {len(stems)} stems")
 
 
 if __name__ == "__main__":

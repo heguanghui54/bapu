@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 
 from bapu.analysis import analyze
-from bapu.models import MODELS, cache_dir, find_models
+from bapu.models import ANALYSIS_MODELS, cache_dir, find_models
 from bapu.project import atomic_write, digest
 from bapu.score import write_midi
 
@@ -28,8 +28,8 @@ def main():
     if not parent.is_file():
         parser.error(f"Missing adjacent MERT checkpoint of the same quantization: {parent.name}")
     runner = args.runner.resolve(strict=True)
-    paths = find_models([str(path) for path in args.models], cache_dir())
-    if len(paths) != len(MODELS):
+    paths = find_models([str(path) for path in args.models], cache_dir(), ANALYSIS_MODELS)
+    if len(paths) != len(ANALYSIS_MODELS):
         parser.error("Prepare Basic Pitch and Beat This! weights before comparing.")
     sources = [path.resolve(strict=True) for path in args.audio]
     args.output.mkdir(parents=True, exist_ok=False)

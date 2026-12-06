@@ -28,6 +28,12 @@ class Model:
 
 
 MODELS = tuple(Model(**entry) for entry in json.loads(files("bapu").joinpath("models.json").read_text(encoding="utf-8")))
+ANALYSIS_MODELS = ("pitch", "beat")
+SEPARATION_MODELS = ("demucs", "melband")
+
+
+def selected_models(model_ids=None) -> tuple[Model, ...]:
+    return MODELS if model_ids is None else tuple(model for model in MODELS if model.id in model_ids)
 
 
 def cache_dir() -> Path:
@@ -49,6 +55,17 @@ def search_roots(custom: list[str], cache: Path) -> list[Path]:
     roots += [Path(value).expanduser() for value in os.environ.get("BAPU_MODEL_DIRS", "").split(os.pathsep) if value]
     roots += [cache, torch_home / "hub" / "checkpoints", home / "Library/Caches/torch/hub/checkpoints",
               home / "Downloads", home / "Downloads/models"]
+    roots += [home / "Library/Application Support/Yuanye Music/models", home / ".config/Yuanye Music/models"]
+    for variable in ("LOCALAPPDATA", "APPDATA", "XDG_DATA_HOME"):
+        if value := os.environ.get(variable):
+            roots.append(Path(value) / "Yuanye Music" / "models")
+    if sys.platform == "darwin":
+        for volume in sorted(Path("/Volumes").glob("*")):
+            roots += [volume / "原野 Music 本机资料/Yuanye Music/models", volume / "Yuanye Music/models",
+                      volume / "模型", volume / "models"]
+    hf_default = Path(os.environ.get("HF_HOME", xdg / "huggingface")) / "hub"
+    hf_hub = Path(os.environ.get("HF_HUB_CACHE", hf_default))
+    roots += sorted((hf_hub / "models--KimberleyJSN--melbandroformer/snapshots").glob("*"))
     roots += [Path(location) for location in sys.path if location]
     roots += sorted((home / "Library" / "Python").glob("*/lib/python/site-packages"))
     if os.name == "nt" and (appdata := os.environ.get("APPDATA")):
@@ -69,12 +86,14 @@ def valid(path: Path, model: Model) -> bool:
         return False
 
 
-def find_models(custom: list[str], cache: Path) -> dict[str, str]:
+def find_models(custom: list[str], cache: Path, model_ids=None) -> dict[str, str]:
     roots = search_roots(custom, cache)
     locations = ("", "models", "weights", "checkpoints", "hub/checkpoints", "icassp_2022",
-                 "saved_models/icassp_2022", "basic_pitch/saved_models/icassp_2022")
+                 "saved_models/icassp_2022", "basic_pitch/saved_models/icassp_2022",
+                 "optional-modules/local-vocal-separator/downloads", "local-vocal-separator/downloads", "downloads",
+                 "demucs", "Demucs_Models/v4_repo", "models/Demucs_Models/v4_repo", "models/MDX_Net_Models")
     ready = {}
-    for model in MODELS:
+    for model in selected_models(model_ids):
         for root in roots:
             candidates = [root / location / name for location in locations for name in (model.file, *model.aliases)]
             if root.is_file():
@@ -86,14 +105,14 @@ def find_models(custom: list[str], cache: Path) -> dict[str, str]:
     return ready
 
 
-def prepare_models(custom: list[str], cache: Path, staging: Path, report) -> dict[str, str]:
-    ready = find_models(custom, cache)
-    missing = [model for model in MODELS if model.id not in ready]
+def prepare_models(custom: list[str], cache: Path, staging: Path, report, model_ids=None) -> dict[str, str]:
+    ready = find_models(custom, cache, model_ids)
+    missing = [model for model in selected_models(model_ids) if model.id not in ready]
     total, downloaded = sum(model.size for model in missing), 0
     for model in missing:
         report(round(downloaded / total * 98), f"正在下载 {model.name}")
         cache.mkdir(parents=True, exist_ok=True)
-        request = Request(model.url, headers={"User-Agent": "Bapu/0.1 model setup", "Accept-Encoding": "identity"})
+        request = Request(model.url, headers={"User-Agent": "Bapu model setup", "Accept-Encoding": "identity"})
         temporary = None
         try:
             with NamedTemporaryFile(dir=staging, prefix=model.id, suffix=".part", delete=False) as output:

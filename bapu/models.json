@@ -24,5 +24,31 @@
     "source": "https://github.com/CPJKU/beat_this/tree/v1.1.0#models",
     "license": "MIT",
     "license_url": "https://github.com/CPJKU/beat_this/blob/v1.1.0/LICENSE"
+  },
+  {
+    "id": "demucs",
+    "name": "Demucs（htdemucs_6s）",
+    "purpose": "分离人声、鼓、贝斯、吉他、钢琴、其他伴奏",
+    "file": "5c90dfd2-34c22ccb.th",
+    "aliases": ["5c90dfd2.th", "htdemucs_6s.th"],
+    "size": 54996327,
+    "sha256": "34c22ccb381c6f9fdbf324f04e1e2fe21aaaf293f5ded163a162697ff9a02ddd",
+    "url": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/5c90dfd2-34c22ccb.th",
+    "source": "https://github.com/facebookresearch/demucs#available-models",
+    "license": "MIT（推理代码）",
+    "license_url": "https://github.com/facebookresearch/demucs/blob/main/LICENSE"
+  },
+  {
+    "id": "melband",
+    "name": "MelBandRoFormer（Kim）",
+    "purpose": "分离人声和伴奏",
+    "file": "MelBandRoformer.ckpt",
+    "aliases": ["MelBandRoFormer.ckpt", "vocals_mel_band_roformer.ckpt"],
+    "size": 913106900,
+    "sha256": "87201f4d31afb5bc79993230fc49446918425574db48c01c405e44f365c7559e",
+    "url": "https://huggingface.co/KimberleyJSN/melbandroformer/resolve/ac9b0614ab3cd7f77219e18ba494dfd93956c348/MelBandRoformer.ckpt",
+    "source": "https://huggingface.co/KimberleyJSN/melbandroformer",
+    "license": "MIT",
+    "license_url": "https://huggingface.co/KimberleyJSN/melbandroformer/blob/ac9b0614ab3cd7f77219e18ba494dfd93956c348/README.md"
   }
 ]

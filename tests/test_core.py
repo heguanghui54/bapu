@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from bapu import models
-from bapu.project import Project, load, save
+from bapu.project import MIX, Project, Track, load, save
 from bapu.score import Candidate, GRID, Note, Score, TPQ, make_grid, quantize, select_melody, write_midi
 
 
@@ -59,8 +59,41 @@ class ProjectTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "校验"):
                 load(second)
 
+    def test_reopen_selected_stem_and_keep_separate_scores(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = root / "输入.mp3"
+            vocals = root / "人声.flac"
+            original.write_bytes(b"original")
+            vocals.write_bytes(b"vocals")
+            project = Project("输入", original, 2.0, Score(notes=[Note(60, 0, GRID)]),
+                              tracks={"vocals": Track(vocals)}, active_track="vocals")
+            project.active_score = Score(notes=[Note(64, 0, GRID)])
+            path = root / "tracks.bapu"
+            save(project, path)
+            reopened = load(path)
+            self.assertEqual(reopened, project)
+            self.assertEqual(reopened.active_audio.suffix, ".flac")
+            self.assertEqual(reopened.active_score.notes[0].pitch, 64)
+            reopened.active_track = MIX
+            self.assertEqual(reopened.active_score.notes[0].pitch, 60)
+            reopened.tracks["vocals"].audio.write_bytes(b"damaged")
+            with self.assertRaisesRegex(ValueError, "人声.*校验"):
+                load(path)
+
 
 class ModelTests(unittest.TestCase):
+    def test_install_only_requested_separation_model(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = replace(models.MODELS[2], size=7, sha256=sha256(b"weights").hexdigest())
+            all_models = (*models.MODELS[:2], model, models.MODELS[3])
+            with patch.object(models, "MODELS", all_models):
+                with patch.object(models, "urlopen", return_value=BytesIO(b"weights")) as fetch:
+                    ready = models.prepare_models([], root / "cache", root, lambda *_: None, ("demucs",))
+            self.assertEqual(list(ready), ["demucs"])
+            fetch.assert_called_once()
+
     def test_reuse_shared_file_and_download_only_the_missing_model(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

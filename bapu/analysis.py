@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from bapu.audio import AudioError, decode
-from bapu.models import MODELS, valid
+from bapu.models import ANALYSIS_MODELS, selected_models, valid
 from bapu.score import Candidate, Score, infer_key, make_grid, quantize, select_melody
 
 MODEL_RATE = 22050
@@ -65,21 +65,43 @@ def pitch_candidates(audio: np.ndarray, path: str, report) -> list[Candidate]:
     return candidates
 
 
-def analyze(path: Path, weights: dict[str, str], report) -> Score:
+def resample_mono(path: Path) -> np.ndarray:
     import soxr
 
-    for model in MODELS:
-        if not valid(Path(weights.get(model.id, "")), model):
-            raise AudioError(f"{model.name} 缺失或校验失败 · {model.purpose} · {model.source}")
-    report(4, "正在解码 MP3")
     pcm, rate = decode(path)
     mono = pcm.mean(axis=1)
     # Use the strongest channel when a phase-inverted stereo mix cancels in mono.
     if np.max(np.abs(mono)) < np.max(np.abs(pcm)) * 0.05:
         mono = pcm[:, np.argmax(np.max(np.abs(pcm), axis=0))]
-    audio = np.asarray(soxr.resample(mono, rate, MODEL_RATE), dtype=np.float32)
+    return np.asarray(soxr.resample(mono, rate, MODEL_RATE), dtype=np.float32)
+
+
+def clean_stem_candidates(candidates, stem, mix):
+    def rms(audio):
+        return float(np.sqrt(np.mean(audio ** 2))) if audio.size else 0.0
+
+    window = MODEL_RATE // 10
+    level = np.percentile([rms(stem[first:first + window]) for first in range(0, len(stem), window)], 80)
+    result = []
+    for candidate in candidates:
+        segment = slice(round(candidate.start_s * MODEL_RATE), round(candidate.end_s * MODEL_RATE))
+        stem_level = rms(stem[segment])
+        if stem_level >= 0.025 * level and (stem_level >= 0.10 * level or stem_level >= 0.10 * rms(mix[segment])):
+            result.append(candidate)
+    return result
+
+
+def analyze(path: Path, weights: dict[str, str], report, *, rhythm_audio: Path | None = None) -> Score:
+    for model in selected_models(ANALYSIS_MODELS):
+        if not valid(Path(weights.get(model.id, "")), model):
+            raise AudioError(f"{model.name} 缺失或校验失败 · {model.purpose} · {model.source}")
+    report(4, "正在解码音轨")
+    audio = resample_mono(path)
+    mix = resample_mono(rhythm_audio) if rhythm_audio else audio
     report(12, "正在加载 Basic Pitch")
     candidates = pitch_candidates(audio, weights["pitch"], report)
+    if rhythm_audio:
+        candidates = clean_stem_candidates(candidates, audio, mix)
     if not candidates:
         raise AudioError("未提取到可量化的音符，可试听原音或手动建谱")
 
@@ -89,7 +111,7 @@ def analyze(path: Path, weights: dict[str, str], report) -> Score:
 
     torch.set_num_threads(min(4, torch.get_num_threads()))
     tracker = Audio2Beats(checkpoint_path=weights["beat"], device="cpu")
-    beats, downbeats = tracker(audio, MODEL_RATE)
+    beats, downbeats = tracker(mix, MODEL_RATE)
     report(92, "筛选主旋律并进行节奏量化")
     score = make_grid(beats.tolist(), downbeats.tolist())
     score.engine = "Basic Pitch ICASSP 2022 + Beat This! final0"
