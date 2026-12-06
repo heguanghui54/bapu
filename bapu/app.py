@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -426,7 +427,8 @@ class Window(QMainWindow):
                 cache.mkdir(parents=True, exist_ok=True)
             self.temporary = TemporaryDirectory(prefix=".bapu-job-", dir=cache if kind == "download" else None)
             request = Path(self.temporary.name) / "request.json"
-            request.write_text(json.dumps({"kind": kind, **payload}, ensure_ascii=False), encoding="utf-8")
+            request.write_text(json.dumps({"kind": kind, "owner_pid": os.getpid(), **payload}, ensure_ascii=False),
+                               encoding="utf-8")
         except OSError as exc:
             process.deleteLater()
             self.show_error("无法启动任务", exc)

@@ -78,7 +78,8 @@ def main():
         bundle = DIST / "Bapu.app"
         info = bundle / "Contents" / "Info.plist"
         version_info = plistlib.loads(info.read_bytes())
-        version_info.update(CFBundleShortVersionString=__version__, CFBundleVersion=__version__)
+        version_info.update(CFBundleShortVersionString=__version__, CFBundleVersion=__version__,
+                            LSMinimumSystemVersion="14.0")
         info.write_bytes(plistlib.dumps(version_info))
         run("codesign", "--force", "--sign", "-", bundle)
     stage = BUILD / ("stage-" + slug)

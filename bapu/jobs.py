@@ -2,10 +2,18 @@
 
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
+from threading import Thread
 import time
 
 from bapu.project import atomic_write
+
+
+def quit_after_owner_exits(owner_pid: int) -> None:
+    while os.getppid() == owner_pid:
+        time.sleep(0.5)
+    os._exit(1)
 
 
 def run_job(request_path: Path) -> int:
@@ -25,6 +33,9 @@ def run_job(request_path: Path) -> int:
 
     try:
         request = json.loads(request_path.read_text(encoding="utf-8"))
+        # A native desktop crash can leave inference running outside the window.
+        if os.name == "posix" and (owner_pid := request.get("owner_pid")) is not None:
+            Thread(target=quit_after_owner_exits, args=(owner_pid,), daemon=True).start()
         kind = request["kind"]
         if kind == "probe":
             from bapu.audio import probe

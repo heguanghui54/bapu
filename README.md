@@ -26,7 +26,7 @@
 
 ## 从源码运行或打包
 
-需要 Python 3.11 或 3.12，以及 C 编译器。Apple Silicon Mac 和 Windows x64 使用同一套应用源码。发布构建以 Python 3.11 为基准。
+从源码构建需要 Python 3.11 或 3.12，以及 C 编译器。桌面安装包支持 macOS 14 及以上的 Apple Silicon Mac 和 Windows x64。发布构建以 Python 3.11 为基准。
 
 ```sh
 uv sync --locked --python 3.11 --extra build

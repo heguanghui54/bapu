@@ -4,7 +4,7 @@
 
 | 组件 | 用途 | 条款与源码 |
 | --- | --- | --- |
-| Qt 6.8.3 / PySide6 Essentials 6.8.3 / Shiboken 6.8.3 | 桌面界面与 PDF | LGPL-3.0 或上游提供的其他选项。[Qt 6.8.3 源码](https://download.qt.io/archive/qt/6.8/6.8.3/single/) · [PySide6 / Shiboken 源码](https://code.qt.io/cgit/pyside/pyside-setup.git/tree/?h=v6.8.3) · [LGPLv3](https://doc.qt.io/qt-6/lgpl.html) |
+| Qt / PySide6 Essentials / Shiboken（macOS 6.12.1、Windows 6.8.3） | 桌面界面与 PDF | LGPL-3.0 或上游提供的其他选项。[Qt 6.12.1 源码](https://download.qt.io/archive/qt/6.12/6.12.1/single/) · [Qt 6.8.3 源码](https://download.qt.io/archive/qt/6.8/6.8.3/single/) · [PySide6 6.12.1 源码](https://code.qt.io/cgit/pyside/pyside-setup.git/tree/?h=v6.12.1) · [PySide6 6.8.3 源码](https://code.qt.io/cgit/pyside/pyside-setup.git/tree/?h=v6.8.3) · [LGPLv3](https://doc.qt.io/qt-6/lgpl.html) |
 | SoundFile 0.13.1 / libsndfile 1.2.2 | MP3 解码 | SoundFile 为 BSD-3-Clause。其桌面轮子包含 LGPL-2.1-or-later 共享库。[SoundFile](https://github.com/bastibe/python-soundfile/tree/0.13.1) · [libsndfile 1.2.2 源码](https://github.com/libsndfile/libsndfile/tree/1.2.2) |
 | sounddevice 0.5.5 / PortAudio | 音频输出 | MIT · [sounddevice](https://github.com/spatialaudio/python-sounddevice) · [PortAudio](https://github.com/PortAudio/portaudio) |
 | ONNX Runtime | 加载 Basic Pitch ONNX 权重 | MIT · [ONNX Runtime](https://github.com/microsoft/onnxruntime/tree/v1.22.1) |
