@@ -1,0 +1,47 @@
+diff --git a/src/sheetsage.h b/src/sheetsage.h
+index 318d4ab..647245e 100644
+--- a/src/sheetsage.h
++++ b/src/sheetsage.h
+@@ -1087 +1087,2 @@ static bool ss2_transcribe(SheetSage2 *        m,
+-                           const DebugDumper * dbg) {
++                           const DebugDumper * dbg,
++                           std::vector<NotEvent> * timed_events = nullptr) {
+@@ -1177,0 +1179,3 @@ static bool ss2_transcribe(SheetSage2 *        m,
++    if (ok && timed_events) {
++        *timed_events = std::move(stitched);
++    }
+diff --git a/tools/yue-transcribe.cpp b/tools/yue-transcribe.cpp
+index acb2389..895285f 100644
+--- a/tools/yue-transcribe.cpp
++++ b/tools/yue-transcribe.cpp
+@@ -28,0 +29 @@ static void print_usage(const char * prog) {
++            "  --notes-tsv <path>     Write decoded melody note times to TSV\n"
+@@ -45,0 +47 @@ int main(int argc, char ** argv) {
++    const char * notes_path  = nullptr;
+@@ -57,0 +60,2 @@ int main(int argc, char ** argv) {
++        } else if (!strcmp(argv[i], "--notes-tsv") && !last) {
++            notes_path = argv[++i];
+@@ -96 +100,3 @@ int main(int argc, char ** argv) {
+-    bool        ok = ss2_transcribe(&m, audio.data(), (int) audio.size(), melody_only, &abc, &error, &dbg);
++    std::vector<NotEvent> events;
++    bool ok = ss2_transcribe(&m, audio.data(), (int) audio.size(), melody_only, &abc, &error, &dbg,
++                             notes_path ? &events : nullptr);
+@@ -107,0 +114,18 @@ int main(int argc, char ** argv) {
++    if (notes_path) {
++        FILE * notes_file = fopen(notes_path, "wb");
++        if (!notes_file) {
++            fprintf(stderr, "[Transcribe] FATAL: cannot write %s\n", notes_path);
++            return 1;
++        }
++        bool wrote_notes = fputs("track\tpitch\tstart_s\tend_s\n", notes_file) >= 0;
++        for (const NotEvent & event : events) {
++            for (const NotNote & note : event.melody) {
++                wrote_notes = fprintf(notes_file, "%d\t%d\t%.9f\t%.9f\n",
++                                      note.track, note.pitch, event.time, note.end_time) >= 0 && wrote_notes;
++            }
++        }
++        if (fclose(notes_file) != 0 || !wrote_notes) {
++            fprintf(stderr, "[Transcribe] FATAL: cannot write %s\n", notes_path);
++            return 1;
++        }
++    }

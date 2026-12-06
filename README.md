@@ -45,3 +45,13 @@ macOS 构建产出拖放安装的 DMG，Windows 构建产出解压即用的 ZIP�
 uv run --locked python scripts/compare.py --runner /path/to/yue-transcribe \
   --sheetsage /path/to/SheetSage2-Q8_0.gguf --output ./comparison-run song.mp3
 ```
+
+加入 `--vocal-track /path/to/vocals.flac` 可让两套模型分析同一条完整人声轨。简谱使用原始 MP3 的 Beat This! 拍点和小节线。输出包括两套可打开的扒谱项目、PDF、MIDI，以及 SheetSage2 的原始 ABC 和带秒级时间的音符。
+
+这项对照需要在 [yue2.cpp 固定提交](https://github.com/ServeurpersoCom/yue2.cpp/tree/e646d5228911ae1b81ac2a261115a255848ce85f) 应用 [音符时间导出补丁](scripts/yue2-timed-events.patch)，再构建 `yue-transcribe`。两份 GGUF 权重的授权为 CC BY-NC 4.0，本流程用于非商业对照。
+
+```sh
+git apply --unidiff-zero /path/to/bapu/scripts/yue2-timed-events.patch
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target yue-transcribe --parallel
+```
