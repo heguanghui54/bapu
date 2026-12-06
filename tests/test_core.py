@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from bapu import models
+from bapu.harmony import read_tsv
 from bapu.project import MIX, Project, Track, load, save
 from bapu.score import Candidate, GRID, Note, Score, TPQ, make_grid, quantize, select_melody, write_midi
 
@@ -38,6 +39,28 @@ class ScoreTests(unittest.TestCase):
 
 
 class ProjectTests(unittest.TestCase):
+    def test_harmony_time_axis_survives_melody_edits_and_reopening(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = root / "原音.mp3"
+            original.write_bytes(b"original")
+            tsv = root / "harmony.tsv"
+            tsv.write_text("kind\ttime_s\tvalue\nkey\t0.01\tBb\nchord\t0.75\tA#/C##\nchord\t1.4\tN\n",
+                           encoding="utf-8")
+            harmony = read_tsv(tsv, 2)
+            score = Score(notes=[Note(58, 0, GRID)])
+            project = Project("和弦试听", original, 2, score=score, harmony=harmony)
+            path = root / "score.bapu"
+            save(project, path)
+            reopened = load(path)
+            self.assertEqual(reopened.harmony, harmony)
+            self.assertEqual(reopened.harmony.tonic_at(0), 10)
+            self.assertEqual(reopened.harmony.chords[0].value, "Bb/D")
+            self.assertEqual(reopened.harmony.chords[0].time_s, 0.75)
+            reopened.score = replace(score, bpm=92)
+            save(reopened, path)
+            self.assertEqual(load(path).harmony, harmony)
+
     def test_reopen_edit_save_as_and_verify_source(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

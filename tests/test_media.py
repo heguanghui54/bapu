@@ -11,8 +11,9 @@ from PySide6.QtWidgets import QApplication
 
 from bapu.analysis import MODEL_RATE, join_sustained_notes
 from bapu.audio import AudioError, RELEASE_SECONDS, decode, probe, read_segment, render_melody
+from bapu.harmony import Change, Harmony
 from bapu.mixer import StemMixer
-from bapu.notation import symbols, write_pdf
+from bapu.notation import ScoreBoard, measure_chords, symbols, write_pdf
 from bapu.score import Note, Score, TPQ, write_midi
 
 
@@ -74,6 +75,23 @@ class MediaTests(unittest.TestCase):
                 self.assertFalse(np.any(out[total - first - len(steps) * frames:]))
             finally:
                 mixer.close()
+
+    def test_harmony_labels_and_playhead_share_the_recording_clock(self):
+        score = Score(anchors=[0.0, 0.45, 0.94, 1.49, 2.04, 2.66],
+                      notes=[Note(58, 0, TPQ)])
+        harmony = Harmony([Change(0.45, "Bb"), Change(2.04, "F/A")], [Change(0, "Bb")])
+        self.assertEqual(measure_chords(harmony, score, 0), [(TPQ, "Bb")])
+        self.assertEqual(measure_chords(harmony, score, 1), [(4 * TPQ, "F/A")])
+        board = ScoreBoard(lambda _: None)
+        board.set_score(score, 4, 0, harmony)
+        board.set_playhead(2.04)
+        self.assertEqual(board.play_tick, 4 * TPQ)
+        board.set_playhead(0.45)
+        self.assertEqual(board.play_tick, TPQ)
+        with TemporaryDirectory() as tmp:
+            output = Path(tmp) / "和弦与旋律.pdf"
+            write_pdf(score, "和弦与旋律", 4, output, harmony=harmony)
+            self.assertTrue(output.read_bytes().startswith(b"%PDF-"))
 
     def test_tied_score_and_pdf(self):
         score = Score(notes=[Note(72, TPQ * 3, TPQ * 2), Note(67, TPQ * 5, TPQ // 2)])

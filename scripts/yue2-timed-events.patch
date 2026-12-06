@@ -1,7 +1,16 @@
 diff --git a/src/sheetsage.h b/src/sheetsage.h
-index 318d4ab..647245e 100644
+index 318d4ab..369254c 100644
 --- a/src/sheetsage.h
 +++ b/src/sheetsage.h
+@@ -276 +276 @@ static AdapterTerms ss2_lora_terms(const GGUFModel & gf, float scale) {
+-static bool ss2_load(SheetSage2 * m, const char * gguf_path) {
++static bool ss2_load(SheetSage2 * m, const char * gguf_path, const char * mert_override = nullptr) {
+@@ -294 +294 @@ static bool ss2_load(SheetSage2 * m, const char * gguf_path) {
+-    std::string mert_path = mert_beside(gguf_path, base_model);
++    std::string mert_path = mert_override ? mert_override : mert_beside(gguf_path, base_model);
+@@ -296 +296 @@ static bool ss2_load(SheetSage2 * m, const char * gguf_path) {
+-        fprintf(stderr, "[SheetSage] FATAL: %s expects %s beside it\n", gguf_path, mert_path.c_str());
++        fprintf(stderr, "[SheetSage] FATAL: %s expects MERT at %s\n", gguf_path, mert_path.c_str());
 @@ -1087 +1087,2 @@ static bool ss2_transcribe(SheetSage2 *        m,
 -                           const DebugDumper * dbg) {
 +                           const DebugDumper * dbg,
@@ -11,22 +20,63 @@ index 318d4ab..647245e 100644
 +        *timed_events = std::move(stitched);
 +    }
 diff --git a/tools/yue-transcribe.cpp b/tools/yue-transcribe.cpp
-index acb2389..895285f 100644
+index acb2389..82d9530 100644
 --- a/tools/yue-transcribe.cpp
 +++ b/tools/yue-transcribe.cpp
-@@ -28,0 +29 @@ static void print_usage(const char * prog) {
+@@ -28,0 +29,3 @@ static void print_usage(const char * prog) {
 +            "  --notes-tsv <path>     Write decoded melody note times to TSV\n"
-@@ -45,0 +47 @@ int main(int argc, char ** argv) {
++            "  --mert <gguf>         Use an explicit MERT GGUF instead of the adjacent file\n"
++            "  --harmony-tsv <path>   Write decoded chord and key changes with source times\n"
+@@ -37,0 +41,25 @@ static void print_usage(const char * prog) {
++static bool write_harmony(const char * path, const std::vector<NotEvent> & events, const NotTables & tables) {
++    FILE * out = fopen(path, "wb");
++    if (!out) {
++        return false;
++    }
++    bool ok = fputs("kind\ttime_s\tvalue\n", out) >= 0;
++    std::string last_key, last_chord = "N";
++    for (const NotEvent & event : events) {
++        auto key = tables.key_abc.find(event.key);
++        if (key != tables.key_abc.end() && key->second != last_key) {
++            last_key = key->second;
++            ok = fprintf(out, "key\t%.9f\t%s\n", event.time, last_key.c_str()) >= 0 && ok;
++        }
++        auto chord = tables.chord_abc.find(event.chord);
++        if (chord != tables.chord_abc.end()) {
++            const std::string value = chord->second.empty() ? "N" : chord->second;
++            if (value != last_chord) {
++                last_chord = value;
++                ok = fprintf(out, "chord\t%.9f\t%s\n", event.time, last_chord.c_str()) >= 0 && ok;
++            }
++        }
++    }
++    return fclose(out) == 0 && ok;
++}
++
+@@ -45,0 +74,3 @@ int main(int argc, char ** argv) {
 +    const char * notes_path  = nullptr;
-@@ -57,0 +60,2 @@ int main(int argc, char ** argv) {
++    const char * mert_path = nullptr;
++    const char * harmony_path = nullptr;
+@@ -57,0 +89,6 @@ int main(int argc, char ** argv) {
 +        } else if (!strcmp(argv[i], "--notes-tsv") && !last) {
 +            notes_path = argv[++i];
-@@ -96 +100,3 @@ int main(int argc, char ** argv) {
++        } else if (!strcmp(argv[i], "--mert") && !last) {
++            mert_path = argv[++i];
++        } else if (!strcmp(argv[i], "--harmony-tsv") && !last) {
++            harmony_path = argv[++i];
+@@ -88 +125 @@ int main(int argc, char ** argv) {
+-    if (!ss2_load(&m, model_path)) {
++    if (!ss2_load(&m, model_path, mert_path)) {
+@@ -96 +133,3 @@ int main(int argc, char ** argv) {
 -    bool        ok = ss2_transcribe(&m, audio.data(), (int) audio.size(), melody_only, &abc, &error, &dbg);
 +    std::vector<NotEvent> events;
 +    bool ok = ss2_transcribe(&m, audio.data(), (int) audio.size(), melody_only, &abc, &error, &dbg,
-+                             notes_path ? &events : nullptr);
-@@ -107,0 +114,18 @@ int main(int argc, char ** argv) {
++                             notes_path || harmony_path ? &events : nullptr);
+@@ -107,0 +147,22 @@ int main(int argc, char ** argv) {
++    if (harmony_path && !write_harmony(harmony_path, events, m.tok.tables)) {
++        fprintf(stderr, "[Transcribe] FATAL: cannot write %s\n", harmony_path);
++        return 1;
++    }
 +    if (notes_path) {
 +        FILE * notes_file = fopen(notes_path, "wb");
 +        if (!notes_file) {

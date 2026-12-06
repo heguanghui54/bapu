@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 from tempfile import NamedTemporaryFile
 
+from bapu.harmony import Harmony, from_dict as harmony_from_dict
 from bapu.score import Note, Score
 
 MIX = "mix"
@@ -34,6 +35,7 @@ class Project:
     path: Path | None = None
     tracks: dict[str, Track] = field(default_factory=dict)
     active_track: str = MIX
+    harmony: Harmony | None = None
 
     @property
     def active_audio(self) -> Path:
@@ -114,9 +116,12 @@ def save(project: Project, path: Path) -> None:
         raise ValueError("当前音轨不在项目中")
     source_hash, audio = store_audio(project.audio, assets, "mp3")
     data = {
-        "schema": 2 if project.tracks else 1, "title": project.title, "duration": project.duration,
+        "schema": 3 if project.harmony else 2 if project.tracks else 1, "title": project.title, "duration": project.duration,
         "audio_sha256": source_hash, "score": serialize_score(project.score),
     }
+    if project.harmony:
+        project.harmony.validate(project.duration)
+        data["harmony"] = asdict(project.harmony)
     saved_tracks = {}
     if project.tracks:
         data["active_track"] = project.active_track
@@ -143,7 +148,7 @@ def load_audio(assets: Path, source_hash: str, extension: str, name: str) -> Pat
 def load(path: Path) -> Project:
     path = path.resolve()
     data = json.loads(path.read_text(encoding="utf-8"))
-    if data["schema"] not in (1, 2):
+    if data["schema"] not in (1, 2, 3):
         raise ValueError("该项目使用此版本无法读取的项目格式")
     assets = path.with_suffix(".assets")
     audio = load_audio(assets, data["audio_sha256"], "mp3", "项目原音")
@@ -153,14 +158,15 @@ def load(path: Path) -> Project:
     score = score_from_dict(data["score"]) if data["score"] is not None else None
     tracks = {}
     active_track = MIX
-    if data["schema"] == 2:
-        for name, values in data["tracks"].items():
+    if data["schema"] >= 2:
+        for name, values in data.get("tracks", {}).items():
             if name == MIX or name not in TRACK_LABELS:
                 raise ValueError("项目含有无法识别的分轨")
             track_audio = load_audio(assets, values["audio_sha256"], "flac", TRACK_LABELS[name])
             track_score = score_from_dict(values["score"]) if values["score"] is not None else None
             tracks[name] = Track(track_audio, track_score)
-        active_track = data["active_track"]
+        active_track = data.get("active_track", MIX)
         if active_track != MIX and active_track not in tracks:
             raise ValueError("当前音轨不在项目中")
-    return Project(str(data["title"]), audio, duration, score, path, tracks, active_track)
+    harmony = harmony_from_dict(data["harmony"], duration) if data["schema"] == 3 else None
+    return Project(str(data["title"]), audio, duration, score, path, tracks, active_track, harmony)

@@ -9,6 +9,7 @@
    分轨后点击「播放分轨」，默认同步播放全部音轨。播放时可勾选任意组合，或用「独听当前」只听「音轨」菜单中选定的一轨。所有分轨共用同一个播放进度。
 3. 可从播放位置听到曲末，或选中小节后试听当前音轨和简谱。「播放全曲简谱」旁可选择钢琴、尼龙弦吉他等内置采样音色，可离线播放。可编辑音高、起拍和时值，也可以调整速度、拍号、小节起点和简谱主音。
 4. 保存 `.bapu` 项目会一并保留原始 MP3、分轨和各自的谱面。MIDI 和简谱 PDF 按当前音轨导出，MIDI 中记录所选乐器的通用 MIDI 音色编号。移动项目时，将旁边的 `.assets` 文件夹与项目放在一起。
+5. 「和弦」可从原始混音识别调性和吉他和弦，也可导入 SheetSage2 的原音时间轴 TSV。切到已生成主旋律的音轨，和弦会排在简谱上方，并随工程和简谱 PDF 保存。「谱面跟随播放」让简谱按原音或分轨的当前进度定位。
 
 音频、项目和导出文件均保存在本机。自动谱面为待校对的主旋律草稿，混音可能出现漏音、错音或节奏偏差。
 
@@ -22,6 +23,7 @@
 | Beat This! final0 | `final0.ckpt` 或 `beat_this-final0.ckpt` | 拍点与小节首拍 | 约 81 MB |
 | Demucs htdemucs_6s | `5c90dfd2-34c22ccb.th` | 六轨、人声和伴奏、吉他三轨、指定乐器和其余伴奏 | 约 55 MB |
 | MelBandRoFormer Kim | `MelBandRoformer.ckpt` | 人声和伴奏 | 约 913 MB |
+| SheetSage2 + MERT-v2（Q8_0） | `SheetSage2-Q8_0.gguf`、`MERT-v2-FullSong-Q8_0.gguf` | 和弦与调性识别，非商业评估 | 约 1.01 GB |
 
 程序会检查 Basic Pitch 安装位置、PyTorch / Hugging Face 缓存、原野 Music 模型目录、软件模型缓存和常见下载目录。可在「模型」中添加自定义文件或目录，也可以用 `BAPU_MODEL_DIRS` 配置多个路径，以系统路径分隔符分开。已识别的权重通过 SHA-256 校验后从原位置读取。对缺失权重，可点对应的「下载安装」，后续使用可离线完成。[兼容权重、下载来源和校验值](bapu/models.json)
 
@@ -56,6 +58,8 @@ git apply --unidiff-zero /path/to/bapu/scripts/yue2-timed-events.patch
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target yue-transcribe --parallel
 ```
+
+应用的「从原始混音识别和弦与调性」使用同一个支持 `--harmony-tsv` 与 `--mert` 的程序。首次使用时可选择已构建的 `yue-transcribe`，也可用 `BAPU_SHEETSAGE_RUNNER` 指定路径。两份权重可以从各自原位置加载。独立运行时加入 `--harmony-tsv song.tsv`，即可把生成的时间轴导入同一首歌的工程。
 
 混音的 SheetSage2 ABC 可排成一张吉他和弦与主唱、器乐双声部 PDF。使用本地 [abcjs](https://docs.abcjs.net/) 浏览器脚本和 Chrome。
 

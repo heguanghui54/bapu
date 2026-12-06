@@ -22,7 +22,8 @@ from PySide6.QtWidgets import (
 
 from bapu import __version__
 from bapu.audio import INSTRUMENTS, RELEASE_SECONDS
-from bapu.models import ANALYSIS_MODELS, SEPARATION_MODELS, cache_dir, selected_models
+from bapu.harmony import key_name, read_tsv
+from bapu.models import ANALYSIS_MODELS, HARMONY_MODELS, SEPARATION_MODELS, cache_dir, selected_models
 from bapu.notation import KEY_NAMES, PITCH_NAMES, ScoreBoard, write_pdf
 from bapu.project import MIX, TRACK_LABELS, Project, Track, atomic_write, load, save, score_from_dict
 from bapu.score import GRID, Note, Score, write_midi
@@ -179,6 +180,12 @@ class Window(QMainWindow):
         title_row.addWidget(self.separate_button)
         self.analyze_button = button("分析旋律与节拍", self.start_analysis, True)
         title_row.addWidget(self.analyze_button)
+        self.harmony_button = QPushButton("和弦")
+        harmony_menu = QMenu(self.harmony_button)
+        harmony_menu.addAction("从原始混音识别和弦与调性…", self.start_harmony)
+        harmony_menu.addAction("导入 SheetSage2 和弦时间轴…", self.import_harmony)
+        self.harmony_button.setMenu(harmony_menu)
+        title_row.addWidget(self.harmony_button)
         editor_layout.addLayout(title_row)
 
         play_row = QHBoxLayout()
@@ -253,6 +260,10 @@ class Window(QMainWindow):
         score_layout.addWidget(self.score_header)
         self.timing = label("", "quiet")
         score_layout.addWidget(self.timing)
+        self.follow_score = QCheckBox("谱面跟随播放")
+        self.follow_score.setChecked(True)
+        self.follow_score.toggled.connect(self.follow_toggled)
+        score_layout.addWidget(self.follow_score)
         self.board = ScoreBoard(self.select_bar)
         score_layout.addWidget(self.board, 1)
         navigation = QHBoxLayout()
@@ -351,6 +362,7 @@ class Window(QMainWindow):
         self.models_button.setEnabled(not self.busy())
         self.separate_button.setEnabled(bool(self.project) and not self.busy())
         self.analyze_button.setEnabled(bool(self.project) and not self.busy())
+        self.harmony_button.setEnabled(bool(self.project) and not self.busy())
         self.tracks.setEnabled(not self.busy())
         editing = self.job_kind not in ("analyze", "separate") or not self.busy()
         self.notes.setEnabled(editing)
@@ -387,8 +399,10 @@ class Window(QMainWindow):
         if self.score:
             score = self.score
             self.review_badge.setText("已校对" if score.verified else "待校对")
-            self.score_header.setText(f"简谱    1 = {KEY_NAMES[score.key_pc]}    {score.numerator}/{score.denominator}    ♩ = {score.bpm:g}")
-            self.timing.setText(score.timing_label)
+            harmony = self.project.harmony
+            self.update_score_header()
+            timing = score.timing_label + (" · SheetSage2 和弦与调性" if harmony else "")
+            self.timing.setText(timing)
             self.render_bar()
 
     def render_bar(self):
@@ -402,7 +416,7 @@ class Window(QMainWindow):
         self.bar_total.setText(f"/ {bars}")
         self.prev.setEnabled(self.bar > 0)
         self.next.setEnabled(self.bar < bars - 1)
-        self.board.set_score(score, bars, self.bar)
+        self.board.set_score(score, bars, self.bar, self.project.harmony)
         self.bar_title.setText(f"第 {self.bar + 1} 小节")
         first = score.audio_time(self.bar * score.bar_ticks)
         last = score.audio_time((self.bar + 1) * score.bar_ticks)
@@ -440,7 +454,30 @@ class Window(QMainWindow):
             self.bar = index
             self.notes.clearSelection()
             self.render_bar()
+            self.update_score_header()
             self.board.reveal(self.bar)
+
+    def update_score_header(self, seconds=None):
+        score = self.score
+        if not score:
+            return
+        harmony = self.project.harmony
+        position = score.audio_time(self.bar * score.bar_ticks) if seconds is None else seconds
+        tonic = harmony.tonic_at(position) if harmony else score.key_pc
+        key = f"  ·  {key_name(harmony.key_at(position))}" if harmony else ""
+        self.score_header.setText(f"简谱    1 = {KEY_NAMES[tonic]}    {score.numerator}/{score.denominator}    ♩ = {score.bpm:g}{key}")
+
+    def follow_toggled(self, enabled):
+        seconds = self.stem_mixer.position if enabled and self.stem_mixer else None
+        self.follow_at(seconds)
+
+    def follow_at(self, seconds):
+        if self.follow_score.isChecked() and self.score:
+            self.board.set_playhead(seconds)
+            self.update_score_header(seconds)
+        else:
+            self.board.set_playhead(None)
+            self.update_score_header()
 
     def launch(self, kind, callback, **payload):
         if self.busy():
@@ -458,13 +495,17 @@ class Window(QMainWindow):
             process.deleteLater()
             self.show_error("无法启动任务", exc)
             return
+        running_module = [] if getattr(sys, "frozen", False) else ["-m", "bapu"]
+        self.begin_job(process, kind, callback, sys.executable, [*running_module, "--bapu-job", str(request)])
+
+    def begin_job(self, process, kind, callback, program, arguments):
         self.process, self.job_kind, self.job_done, self.cancelled = process, kind, callback, False
+        self.progress.setRange(0, 0 if kind == "harmony" else 100)
         self.progress.setValue(0)
-        self.status.setText("正在启动…")
+        self.status.setText("SheetSage2 正在分析原始混音…" if kind == "harmony" else "正在启动…")
         process.finished.connect(self.finish_job)
         process.errorOccurred.connect(self.process_error)
-        running_module = [] if getattr(sys, "frozen", False) else ["-m", "bapu"]
-        process.start(sys.executable, [*running_module, "--bapu-job", str(request)])
+        process.start(program, arguments)
         self.refresh()
 
     def scan_models(self, after=None, *, model_ids=ANALYSIS_MODELS):
@@ -503,9 +544,12 @@ class Window(QMainWindow):
                 started, first, last = self.full_playback
                 position = min(last, first + monotonic() - started) if active else last
                 self.seek.setValue(round(position * 10))
+                if self.playback_source != "简谱":
+                    self.follow_at(position)
             if not active:
                 self.playing = False
                 self.full_playback = None
+                self.follow_at(None)
                 self.stop_button.setEnabled(False)
                 if not self.busy():
                     self.status.setText("播放结束")
@@ -528,6 +572,8 @@ class Window(QMainWindow):
         try:
             if self.cancelled:
                 self.status.setText("已取消任务")
+            elif exit_code == 0 and self.job_kind == "harmony":
+                callback(Path(staging.name) / "harmony.tsv")
             elif exit_code == 0 and "result" in data:
                 callback(data["result"])
             else:
@@ -582,7 +628,7 @@ class Window(QMainWindow):
 
         def choose(directory):
             path = (QFileDialog.getExistingDirectory(dialog, "选择现有模型目录") if directory else
-                    QFileDialog.getOpenFileName(dialog, "选择已有模型", "", "模型权重 (*.onnx *.ckpt *.th);;所有文件 (*)")[0])
+                    QFileDialog.getOpenFileName(dialog, "选择已有模型", "", "模型权重 (*.onnx *.ckpt *.th *.gguf);;所有文件 (*)")[0])
             if path:
                 pending.append(path)
                 dialog.accept()
@@ -815,6 +861,57 @@ class Window(QMainWindow):
             self.dirty = True
             self.refresh()
 
+    def import_harmony(self):
+        if not self.project or self.busy():
+            return
+        filename, _ = QFileDialog.getOpenFileName(self, "导入和弦时间轴", "", "SheetSage2 和弦时间轴 (*.tsv)")
+        if filename:
+            try:
+                self.attach_harmony(Path(filename))
+            except (OSError, ValueError) as exc:
+                self.show_error("无法导入和弦", exc)
+
+    def attach_harmony(self, path):
+        harmony = read_tsv(path, self.project.duration)
+        self.project.harmony = harmony
+        self.dirty = True
+        self.refresh()
+        if self.score:
+            self.status.setText(f"已添加吉他和弦 · {key_name(harmony.key_at(0))}")
+        else:
+            self.status.setText("已添加和弦与调性，生成旋律后显示在简谱上方")
+
+    def start_harmony(self):
+        if not self.project or self.busy():
+            return
+        cache_bin = cache_dir().parent / "bin" / ("yue-transcribe.exe" if os.name == "nt" else "yue-transcribe")
+        candidates = (self.settings.value("harmony_runner", ""), os.getenv("BAPU_SHEETSAGE_RUNNER"),
+                      str(cache_bin), shutil.which("yue-transcribe"))
+        runner = next((path for path in candidates if path and Path(path).is_file() and os.access(path, os.X_OK)), None)
+        if not runner:
+            runner, _ = QFileDialog.getOpenFileName(self, "选择支持和弦时间轴的 yue-transcribe 程序")
+            if not runner:
+                return
+            self.settings.setValue("harmony_runner", runner)
+
+        def run_when_ready():
+            if not set(HARMONY_MODELS) <= self.models.keys():
+                self.model_dialog(run_when_ready, model_ids=HARMONY_MODELS)
+                return
+            try:
+                self.temporary = TemporaryDirectory(prefix=".bapu-harmony-")
+            except OSError as exc:
+                self.show_error("无法启动和弦识别", exc)
+                return
+            target = Path(self.temporary.name)
+            self.begin_job(QProcess(self), "harmony", self.attach_harmony, runner, [
+                "--model", self.models["sheetsage"], "--mert", self.models["mert"],
+                "--audio", str(self.project.audio), "--out", str(target / "score.abc"),
+                "--harmony-tsv", str(target / "harmony.tsv"),
+            ])
+
+        self.scan_models(run_when_ready, model_ids=HARMONY_MODELS)
+
     def playback_duration(self) -> float:
         if self.playback_source == "简谱" and self.score and self.score.notes:
             return self.score.playback_duration + RELEASE_SECONDS
@@ -934,6 +1031,7 @@ class Window(QMainWindow):
                 self.update_stems()
             if not self.seek.isSliderDown():
                 self.seek.setValue(round(mixer.position * 10))
+                self.follow_at(mixer.position)
             if mixer.finished.is_set() or (mixer.ready.is_set() and mixer.stream is None and mixer.frame >= mixer.end):
                 self.stop_audio()
                 if not self.busy():
@@ -992,6 +1090,7 @@ class Window(QMainWindow):
                 sd.stop()
             self.playing = False
             self.full_playback = None
+            self.follow_at(None)
             self.stop_button.setEnabled(False)
             self.status.setText("已停止试听")
 
@@ -1033,6 +1132,7 @@ class Window(QMainWindow):
         key = QComboBox()
         key.addItems(KEY_NAMES)
         key.setCurrentIndex(score.key_pc)
+        key.setEnabled(self.project.harmony is None)
         form.addRow("速度（四分音符 / 分）", tempo)
         form.addRow("每小节拍数", numerator)
         form.addRow("每拍音符", denominator)
@@ -1112,7 +1212,7 @@ class Window(QMainWindow):
             if extension == "mid":
                 atomic_write(path, lambda file: write_midi(self.score, file, program=self.instrument.currentData()))
             else:
-                write_pdf(self.score, title, self.score.bar_count(self.project.duration), path)
+                write_pdf(self.score, title, self.score.bar_count(self.project.duration), path, harmony=self.project.harmony)
             self.status.setText(f"已导出 · {path.name}")
         except (OSError, ValueError) as exc:
             self.show_error("导出失败", exc)

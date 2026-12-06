@@ -30,6 +30,7 @@ class Model:
 MODELS = tuple(Model(**entry) for entry in json.loads(files("bapu").joinpath("models.json").read_text(encoding="utf-8")))
 ANALYSIS_MODELS = ("pitch", "beat")
 SEPARATION_MODELS = ("demucs", "melband")
+HARMONY_MODELS = ("sheetsage", "mert")
 
 
 def selected_models(model_ids=None) -> tuple[Model, ...]:
@@ -66,6 +67,7 @@ def search_roots(custom: list[str], cache: Path) -> list[Path]:
     hf_default = Path(os.environ.get("HF_HOME", xdg / "huggingface")) / "hub"
     hf_hub = Path(os.environ.get("HF_HUB_CACHE", hf_default))
     roots += sorted((hf_hub / "models--KimberleyJSN--melbandroformer/snapshots").glob("*"))
+    roots += sorted((hf_hub / "models--Serveurperso--YuE2-GGUF/snapshots").glob("*"))
     roots += [Path(location) for location in sys.path if location]
     roots += sorted((home / "Library" / "Python").glob("*/lib/python/site-packages"))
     if os.name == "nt" and (appdata := os.environ.get("APPDATA")):

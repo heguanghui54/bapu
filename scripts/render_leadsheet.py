@@ -8,15 +8,8 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 
+from bapu.harmony import guitar_chord
 from bapu.project import atomic_write
-
-
-def guitar_chord(symbol: str, flats: bool) -> str:
-    equivalents = {"B#": "C", "C##": "D", "E#": "F", "F##": "G", "G##": "A", "B##": "C#"}
-    if flats:
-        equivalents.update({"A#": "Bb", "D#": "Eb", "G#": "Ab"})
-    return re.sub(r"(^|/)([A-G](?:#{1,2}|b)?)",
-                  lambda note: note[1] + equivalents.get(note[2], note[2]), symbol)
 
 
 def format_abc(raw: str, title: str) -> str:
