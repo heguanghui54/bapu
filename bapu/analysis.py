@@ -1,12 +1,13 @@
 """Run the official models locally and normalize their outputs into a score."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
 from bapu.audio import AudioError, decode
 from bapu.models import ANALYSIS_MODELS, selected_models, valid
-from bapu.score import Candidate, Score, infer_key, make_grid, quantize, select_melody
+from bapu.score import Candidate, Note, Score, infer_key, make_grid, quantize, select_melody
 
 MODEL_RATE = 22050
 FFT_HOP = 256
@@ -91,6 +92,45 @@ def clean_stem_candidates(candidates, stem, mix):
     return result
 
 
+def continuous_at(audio: np.ndarray, seconds: float) -> bool:
+    frame = round(0.01 * MODEL_RATE)
+    center = round(seconds * MODEL_RATE)
+    first, last = center - 8 * frame, center + 8 * frame
+    if first < 0 or last > len(audio):
+        return False
+    windows = audio[first:last].reshape(16, frame)
+    envelope = np.sqrt(np.mean(windows ** 2, axis=1))
+    before = float(np.median(envelope[:5]))
+    after = float(np.median(envelope[-5:]))
+    boundary = envelope[5:11]
+    # A pause, a new rise or a short attack can indicate a real same-pitch repetition.
+    return (min(before, after) > 1e-4
+            and np.min(boundary) >= 0.65 * min(before, after)
+            and after <= 1.65 * before
+            and np.max(boundary) <= 1.75 * max(before, after))
+
+
+def join_sustained_notes(notes: list[Note], audio: np.ndarray) -> list[Note]:
+    joined = []
+    for note in notes:
+        if joined:
+            previous = joined[-1]
+            if (not previous.edited and not note.edited and previous.pitch == note.pitch
+                    and previous.end == note.start and previous.source_end is not None
+                    and note.source_start is not None
+                    and abs(note.source_start - previous.source_end) <= 2 * FFT_HOP / MODEL_RATE
+                    and continuous_at(audio, note.source_start)):
+                duration = note.end - previous.start
+                confidence = previous.confidence
+                if confidence is not None and note.confidence is not None:
+                    confidence = (confidence * previous.length + note.confidence * note.length) / duration
+                joined[-1] = replace(previous, length=duration, source_end=max(previous.source_end, note.source_end),
+                                     confidence=confidence)
+                continue
+        joined.append(note)
+    return joined
+
+
 def analyze(path: Path, weights: dict[str, str], report, *, rhythm_audio: Path | None = None) -> Score:
     for model in selected_models(ANALYSIS_MODELS):
         if not valid(Path(weights.get(model.id, "")), model):
@@ -115,7 +155,7 @@ def analyze(path: Path, weights: dict[str, str], report, *, rhythm_audio: Path |
     report(92, "筛选主旋律并进行节奏量化")
     score = make_grid(beats.tolist(), downbeats.tolist())
     score.engine = "Basic Pitch ICASSP 2022 + Beat This! final0"
-    score.notes = quantize(score, select_melody(candidates))
+    score.notes = join_sustained_notes(quantize(score, select_melody(candidates)), audio)
     score.key_pc = infer_key(score.notes)
     score.validate()
     return score

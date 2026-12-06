@@ -1,14 +1,17 @@
 from pathlib import Path
+from io import BytesIO
 from tempfile import TemporaryDirectory
 import unittest
 
+import mido
 import numpy as np
 import soundfile as sf
 from PySide6.QtWidgets import QApplication
 
+from bapu.analysis import MODEL_RATE, join_sustained_notes
 from bapu.audio import AudioError, RELEASE_SECONDS, decode, probe, read_segment, render_melody
 from bapu.notation import symbols, write_pdf
-from bapu.score import Note, Score, TPQ
+from bapu.score import Note, Score, TPQ, write_midi
 
 
 class MediaTests(unittest.TestCase):
@@ -69,3 +72,23 @@ class MediaTests(unittest.TestCase):
             self.assertGreater(float(np.max(np.abs(audio[:rate // 2]))), 0.01)
             self.assertTrue(np.any(audio[rate // 2:]))
         self.assertGreater(float(np.max(np.abs(piano - guitar))), 0.01)
+
+    def test_held_note_uses_one_attack_but_rearticulated_pitch_stays_separate(self):
+        time = np.arange(3 * MODEL_RATE) / MODEL_RATE
+        audio = (0.25 * np.sin(2 * np.pi * 440 * time)).astype(np.float32)
+        first = Note(69, 3 * TPQ, TPQ, 0.5, 1.0, 0.9)
+        second = Note(69, 4 * TPQ, 2 * TPQ, 1.0, 2.0, 0.8)
+        score = Score(notes=join_sustained_notes([first, second], audio))
+        self.assertEqual([(n.start, n.length) for n in score.notes], [(3 * TPQ, 3 * TPQ)])
+        self.assertTrue(symbols(score, 0)[-1].tie_out and symbols(score, 1)[0].tie_in)
+        render, _ = render_melody(score, program=24)
+        expected, _ = render_melody(Score(notes=[Note(69, 3 * TPQ, 3 * TPQ)]), program=24)
+        np.testing.assert_array_equal(render, expected)
+        midi = BytesIO()
+        write_midi(score, midi)
+        events = mido.MidiFile(file=BytesIO(midi.getvalue())).tracks[0]
+        self.assertEqual(sum(event.type == "note_on" for event in events), 1)
+        self.assertEqual(next(event.time for event in events if event.type == "note_off"), 3 * TPQ)
+
+        audio[round(0.97 * MODEL_RATE):round(1.015 * MODEL_RATE)] = 0
+        self.assertEqual(join_sustained_notes([first, second], audio), [first, second])
