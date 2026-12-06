@@ -6,10 +6,12 @@ import unittest
 import mido
 import numpy as np
 import soundfile as sf
+import sounddevice as sd
 from PySide6.QtWidgets import QApplication
 
 from bapu.analysis import MODEL_RATE, join_sustained_notes
 from bapu.audio import AudioError, RELEASE_SECONDS, decode, probe, read_segment, render_melody
+from bapu.mixer import StemMixer
 from bapu.notation import symbols, write_pdf
 from bapu.score import Note, Score, TPQ, write_midi
 
@@ -36,6 +38,42 @@ class MediaTests(unittest.TestCase):
             source.write_bytes(b"invalid mp3")
             with self.assertRaisesRegex(AudioError, "解码"):
                 probe(source)
+
+    def test_six_stems_switch_without_resetting_shared_audio_position(self):
+        rate = 44100
+        total = 6997
+        first = 1000
+        frames = StemMixer.OUTPUT_FRAMES
+        names = ("vocals", "drums", "bass", "guitar", "piano", "other")
+        time = np.arange(total) / rate
+        stems = {name: 0.08 * np.sin(2 * np.pi * (101 + 89 * index) * time)
+                 for index, name in enumerate(names)}
+        with TemporaryDirectory() as tmp:
+            paths = {name: Path(tmp) / f"{name}.flac" for name in names}
+            for name, path in paths.items():
+                sf.write(path, stems[name], rate, subtype="PCM_24")
+            mixer = StemMixer(paths, set(names), first / rate)
+            try:
+                self.assertTrue(mixer.ready.wait(5))
+                self.assertIsNone(mixer.error)
+                self.assertEqual(mixer.frame, first)
+                out = np.empty((frames, 2), dtype=np.float32)
+                steps = [set(names), {"vocals"}, {"guitar", "piano"}, set(), set(names)]
+                for position, selected in enumerate(steps):
+                    mixer.select(selected)
+                    start = first + position * frames
+                    mixer.render(out, frames, None, None)
+                    fade = len(mixer.fade)
+                    expected = sum((stems[name][start + fade:start + frames] for name in selected),
+                                   np.zeros(frames - fade))
+                    np.testing.assert_allclose(out[fade:], np.column_stack((expected, expected)), atol=1e-6)
+                    self.assertEqual(mixer.frame, start + frames)
+                with self.assertRaises(sd.CallbackStop):
+                    mixer.render(out, frames, None, None)
+                self.assertEqual(mixer.frame, total)
+                self.assertFalse(np.any(out[total - first - len(steps) * frames:]))
+            finally:
+                mixer.close()
 
     def test_tied_score_and_pdf(self):
         score = Score(notes=[Note(72, TPQ * 3, TPQ * 2), Note(67, TPQ * 5, TPQ // 2)])

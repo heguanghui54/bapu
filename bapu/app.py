@@ -16,7 +16,7 @@ from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
-    QMenu, QMessageBox, QProgressBar, QPushButton, QSlider, QSpinBox, QSplitter,
+    QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSlider, QSpinBox, QSplitter,
     QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -52,6 +52,7 @@ QProgressBar { background: #e5ebf5; border: none; border-radius: 4px; min-height
 QProgressBar::chunk { background: #4464b0; border-radius: 4px; }
 QSpinBox, QDoubleSpinBox, QComboBox { min-height: 27px; }
 """
+STEM_PLAYBACK = "分轨混听"
 
 
 def label(message: str, style="", wrap=False):
@@ -106,6 +107,8 @@ class Window(QMainWindow):
         self.playing = False
         self.playback_source = "原音"
         self.full_playback = None
+        self.stem_mixer = None
+        self.stem_choices = {}
         self.timer = QTimer(self)
         self.timer.setInterval(120)
         self.timer.timeout.connect(self.poll)
@@ -207,6 +210,27 @@ class Window(QMainWindow):
         self.stop_button = button("停止", self.stop_audio)
         play_row.addWidget(self.stop_button)
         editor_layout.addLayout(play_row)
+
+        self.stem_controls = QWidget()
+        stem_row = QHBoxLayout(self.stem_controls)
+        stem_row.setContentsMargins(0, 0, 0, 0)
+        self.stem_play = button("播放分轨", self.play_stems)
+        self.stem_play.setToolTip("从当前播放位置同步播放勾选的音轨")
+        stem_row.addWidget(self.stem_play)
+        stem_row.addWidget(button("全选", lambda: self.choose_stems(set(self.stem_choices))))
+        self.stem_solo = button("独听当前", lambda: self.choose_stems({self.project.active_track}))
+        stem_row.addWidget(self.stem_solo)
+        stem_list = QWidget()
+        self.stem_layout = QHBoxLayout(stem_list)
+        self.stem_layout.setContentsMargins(6, 0, 6, 0)
+        self.stem_layout.addStretch()
+        stem_scroll = QScrollArea()
+        stem_scroll.setWidgetResizable(True)
+        stem_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        stem_scroll.setFixedHeight(40)
+        stem_scroll.setWidget(stem_list)
+        stem_row.addWidget(stem_scroll, 1)
+        editor_layout.addWidget(self.stem_controls)
 
         self.empty_score = QFrame(objectName="empty")
         no_score = QVBoxLayout(self.empty_score)
@@ -344,6 +368,7 @@ class Window(QMainWindow):
             return
         self.file_title.setText(title)
         self.file_title.setToolTip(title)
+        self.refresh_stems()
         names = (MIX, *self.project.tracks)
         self.tracks.blockSignals(True)
         if tuple(self.tracks.itemData(i) for i in range(self.tracks.count())) != names:
@@ -467,7 +492,9 @@ class Window(QMainWindow):
             if "message" in data:
                 self.progress.setValue(data.get("progress", 0))
                 self.status.setText(data["message"])
-        if self.playing:
+        if self.stem_mixer is not None:
+            self.poll_stems()
+        elif self.playing:
             import sounddevice as sd
 
             stream = sd.get_stream()
@@ -636,6 +663,7 @@ class Window(QMainWindow):
         self.stop_audio()
         self.clear_track_workspace()
         self.project, self.dirty = project, dirty
+        self.choose_stems(set(self.stem_choices))
         self.bar = 0
         self.playback_source = self.track_label
         self.seek.setValue(0)
@@ -653,6 +681,8 @@ class Window(QMainWindow):
             path = Path(name).with_suffix(".bapu")
         try:
             save(self.project, path)
+            if self.track_workspace and self.stem_mixer is not None:
+                self.stop_audio()
             self.clear_track_workspace()
             self.dirty = False
             self.status.setText(f"已保存 · {path.name}")
@@ -722,12 +752,14 @@ class Window(QMainWindow):
             workspace = TemporaryDirectory(prefix=".bapu-tracks-")
             target = Path(workspace.name) / "stems"
             shutil.move(Path(result[mode.tracks[0]]).parent, target)
+            self.stop_audio()
             self.clear_track_workspace()
             self.track_workspace = workspace
             self.project.tracks = {name: Track(target / Path(result[name]).name) for name in mode.tracks}
+            self.choose_stems(set(self.stem_choices))
             self.select_track_by_name(mode.tracks[0])
             self.dirty = True
-            self.status.setText(f"已分离 {len(mode.tracks)} 条音轨。可试听或生成音轨简谱。")
+            self.status.setText(f"已分离 {len(mode.tracks)} 条音轨。可混听或选择单轨生成简谱。")
 
         self.launch("separate", separated, audio=str(self.project.audio), mode=mode_id, weight=self.models[mode.model_id])
 
@@ -737,11 +769,13 @@ class Window(QMainWindow):
             self.select_track_by_name(name)
 
     def select_track_by_name(self, name):
-        self.stop_audio()
+        if self.stem_mixer is None:
+            self.stop_audio()
         self.project.active_track = name
-        self.playback_source = self.track_label
         self.bar = 0
-        self.seek.setValue(0)
+        if self.stem_mixer is None:
+            self.playback_source = self.track_label
+            self.seek.setValue(0)
         self.notes.clearSelection()
         self.refresh()
         self.board.reveal(0)
@@ -761,7 +795,8 @@ class Window(QMainWindow):
                 return
 
             def analyzed(result):
-                self.stop_audio()
+                if self.stem_mixer is None:
+                    self.stop_audio()
                 self.project.active_score = score_from_dict(result)
                 self.bar = 0
                 self.dirty = True
@@ -796,12 +831,14 @@ class Window(QMainWindow):
         self.time.setText(f"{self.playback_source} {clock(value / 10)} / {clock(self.playback_duration())}")
 
     def seek_playback(self):
-        if self.full_playback is None:
+        if self.full_playback is None and self.stem_mixer is None:
             return
         if self.seek.value() >= self.seek.maximum():
             self.stop_audio()
             return
-        if self.playback_source == "简谱":
+        if self.stem_mixer is not None:
+            self.play_stems(seeking=True)
+        elif self.playback_source == "简谱":
             self.play_melody()
         else:
             self.play_recording()
@@ -831,6 +868,79 @@ class Window(QMainWindow):
                 self.play(read_segment(self.project.active_audio, start, None), f"正在播放全曲{self.track_label}", start=start)
         except (OSError, ValueError, RuntimeError) as exc:
             self.show_error("试听失败", exc)
+
+    def refresh_stems(self):
+        names = tuple(self.project.tracks)
+        self.stem_controls.setVisible(bool(names))
+        self.stem_solo.setEnabled(self.project.active_track in self.project.tracks)
+        if names == tuple(self.stem_choices):
+            return
+        for checkbox in self.stem_choices.values():
+            self.stem_layout.removeWidget(checkbox)
+            checkbox.deleteLater()
+        self.stem_choices.clear()
+        for index, name in enumerate(names):
+            checkbox = QCheckBox(TRACK_LABELS[name])
+            checkbox.setChecked(True)
+            checkbox.toggled.connect(self.update_stems)
+            self.stem_layout.insertWidget(index, checkbox)
+            self.stem_choices[name] = checkbox
+        self.update_stems()
+
+    def selected_stems(self):
+        return {name for name, checkbox in self.stem_choices.items() if checkbox.isChecked()}
+
+    def choose_stems(self, selected):
+        for name, checkbox in self.stem_choices.items():
+            checkbox.blockSignals(True)
+            checkbox.setChecked(name in selected)
+            checkbox.blockSignals(False)
+        self.update_stems()
+
+    def update_stems(self):
+        selected = self.selected_stems()
+        self.stem_play.setEnabled(bool(selected))
+        if self.stem_mixer is not None:
+            self.stem_mixer.select(selected)
+            if not self.busy():
+                self.status.setText(f"正在播放 {len(selected)} 条音轨" if selected else "音轨已静音，播放进度继续")
+
+    def play_stems(self, checked=False, *, seeking=False):
+        if not self.project or not self.project.tracks or (self.stem_mixer is not None and not seeking):
+            return
+        if self.playback_source != STEM_PLAYBACK and self.full_playback is not None:
+            started, first, last = self.full_playback
+            self.seek.setValue(round(min(last, first + monotonic() - started) * 10))
+        from bapu.mixer import StemMixer
+
+        self.stop_audio()
+        if self.playback_source == "简谱" or self.seek.value() >= self.seek.maximum():
+            self.seek.setValue(0)
+        self.playback_source = STEM_PLAYBACK
+        self.update_timeline()
+        paths = {name: track.audio for name, track in self.project.tracks.items()}
+        self.stem_mixer = StemMixer(paths, self.selected_stems(), self.seek.value() / 10)
+        self.playing = True
+        self.stop_button.setEnabled(True)
+        self.status.setText("正在缓冲同步音轨…")
+
+    def poll_stems(self):
+        mixer = self.stem_mixer
+        try:
+            if mixer.error is not None:
+                raise mixer.error
+            if mixer.stream is None and mixer.ready.is_set() and mixer.frame < mixer.end:
+                mixer.open_output()
+                self.update_stems()
+            if not self.seek.isSliderDown():
+                self.seek.setValue(round(mixer.position * 10))
+            if mixer.finished.is_set() or (mixer.ready.is_set() and mixer.stream is None and mixer.frame >= mixer.end):
+                self.stop_audio()
+                if not self.busy():
+                    self.status.setText("播放结束")
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.stop_audio()
+            self.show_error("分轨播放失败", exc)
 
     def play_melody(self, checked=False, *, bar_only=False):
         from bapu.audio import render_melody
@@ -873,9 +983,13 @@ class Window(QMainWindow):
 
     def stop_audio(self):
         if self.playing:
-            import sounddevice as sd
+            if self.stem_mixer is not None:
+                self.stem_mixer.close()
+                self.stem_mixer = None
+            else:
+                import sounddevice as sd
 
-            sd.stop()
+                sd.stop()
             self.playing = False
             self.full_playback = None
             self.stop_button.setEnabled(False)
@@ -893,7 +1007,8 @@ class Window(QMainWindow):
         except ValueError as exc:
             self.show_error("无法应用修改", exc)
             return False
-        self.stop_audio()
+        if self.stem_mixer is None:
+            self.stop_audio()
         self.project.active_score = replace(updated, verified=False)
         self.dirty = True
         self.refresh()

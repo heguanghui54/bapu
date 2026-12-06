@@ -6,6 +6,7 @@
 
 1. 打开应用，拖入 MP3 或点击「导入 MP3」。可以直接播放原音。
 2. 点击「分析旋律与节拍」可从原始音频生成简谱。也可以先点「分轨…」，选择引擎和分轨方式，再从「音轨」菜单选择任意分轨，点击「生成音轨简谱」。分轨谱面使用原始音频的拍点和小节首拍。
+   分轨后点击「播放分轨」，默认同步播放全部音轨。播放时可勾选任意组合，或用「独听当前」只听「音轨」菜单中选定的一轨。所有分轨共用同一个播放进度。
 3. 可从播放位置听到曲末，或选中小节后试听当前音轨和简谱。「播放全曲简谱」旁可选择钢琴、尼龙弦吉他等内置采样音色，可离线播放。可编辑音高、起拍和时值，也可以调整速度、拍号、小节起点和简谱主音。
 4. 保存 `.bapu` 项目会一并保留原始 MP3、分轨和各自的谱面。MIDI 和简谱 PDF 按当前音轨导出，MIDI 中记录所选乐器的通用 MIDI 音色编号。移动项目时，将旁边的 `.assets` 文件夹与项目放在一起。
 
@@ -54,4 +55,12 @@ uv run --locked python scripts/compare.py --runner /path/to/yue-transcribe \
 git apply --unidiff-zero /path/to/bapu/scripts/yue2-timed-events.patch
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target yue-transcribe --parallel
+```
+
+混音的 SheetSage2 ABC 可排成一张吉他和弦与主唱、器乐双声部 PDF。使用本地 [abcjs](https://docs.abcjs.net/) 浏览器脚本和 Chrome。
+
+```sh
+uv run --locked python scripts/render_leadsheet.py ./comparison-run/sheetsage2.abc \
+  --title "歌曲名" --abcjs /path/to/abcjs-basic-min.js --chrome /path/to/chrome \
+  --output ./comparison-run/lead-sheet.pdf
 ```
