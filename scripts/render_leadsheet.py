@@ -43,11 +43,10 @@ def render_pdf(abc, title, bundle, chrome, output):
 <html lang="zh-CN"><head><meta charset="utf-8"><title>{escape(title)}</title>
 <style>
 @page {{ size: A4; margin: 12mm 11mm; }}
-body {{ margin: 0; font-family: -apple-system, "PingFang SC", sans-serif; color: #111827; }}
+body {{ margin: 0; width: 188mm; font-family: -apple-system, "PingFang SC", sans-serif; color: #111827; }}
 h1 {{ margin: 0 0 3mm; font-size: 23pt; font-weight: 650; }}
-.meta {{ margin: 0 0 6mm; font-size: 10pt; color: #475569; }}
-#score > div, #score > svg {{ break-inside: avoid; }}
-#score > div {{ margin: 0 0 2mm; }}
+.meta {{ margin: 0; padding-bottom: 6mm; font-size: 10pt; color: #475569; }}
+#score > div {{ break-inside: avoid; padding-bottom: 2mm; }}
 svg {{ display: block; max-width: 100%; height: auto; }}
 </style></head><body>
 <header><h1>{escape(title)}</h1>
@@ -58,6 +57,9 @@ svg {{ display: block; max-width: 100%; height: auto; }}
 const score = {score_json};
 ABCJS.renderAbc("score", score, {{ oneSvgPerLine: true, staffwidth: 688,
   paddingleft: 3, paddingright: 3, paddingtop: 2, paddingbottom: 3 }});
+const layout = document.getElementById("score");
+layout.style.height = "auto";
+layout.style.overflow = "visible";
 </script></body></html>"""
     with TemporaryDirectory(prefix="bapu-leadsheet-") as staging:
         page = Path(staging) / "score.html"
