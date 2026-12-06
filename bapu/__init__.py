@@ -1,3 +1,3 @@
 """Offline MP3 transcription and numbered notation."""
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"

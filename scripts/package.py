@@ -5,6 +5,7 @@ from importlib import metadata
 from pathlib import Path
 import os
 import platform
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -73,6 +74,13 @@ def main():
     if mac:
         arguments += ["--target-arch", "arm64", "--osx-bundle-identifier", "org.bapu.desktop"]
     run(sys.executable, "-m", "PyInstaller", *arguments, ROOT / "bapu" / "__main__.py")
+    if mac:
+        bundle = DIST / "Bapu.app"
+        info = bundle / "Contents" / "Info.plist"
+        version_info = plistlib.loads(info.read_bytes())
+        version_info.update(CFBundleShortVersionString=__version__, CFBundleVersion=__version__)
+        info.write_bytes(plistlib.dumps(version_info))
+        run("codesign", "--force", "--sign", "-", bundle)
     stage = BUILD / ("stage-" + slug)
     if stage.exists():
         shutil.rmtree(stage)

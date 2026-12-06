@@ -75,6 +75,10 @@ class Score:
     def seconds_per_beat(self) -> float:
         return 60 / self.bpm * 4 / self.denominator
 
+    @property
+    def playback_duration(self) -> float:
+        return self.notes[-1].end * 60 / (self.bpm * TPQ) if self.notes else 0
+
     def audio_time(self, tick: int) -> float:
         """Map a score position to the recording, including detected rubato."""
         beat = tick / self.beat_ticks

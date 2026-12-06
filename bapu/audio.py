@@ -55,12 +55,21 @@ def read_segment(path: Path, start_s: float, end_s: float | None) -> tuple[np.nd
         return stream.read(max(0, end - start), dtype="float32", always_2d=True), rate
 
 
-def render_melody(score: Score, bar: int, rate: int = 44100) -> tuple[np.ndarray, int]:
-    start = bar * score.bar_ticks
-    end = start + score.bar_ticks
+def render_melody(score: Score, bar: int | None = None, rate: int = 44100, *,
+                  start_s: float = 0) -> tuple[np.ndarray, int]:
     tick_samples = rate * 60 / (score.bpm * TPQ)
-    audio = np.zeros(round(score.bar_ticks * tick_samples), dtype=np.float32)
-    for note in score.notes_in_bar(bar):
+    if bar is None:
+        end = score.notes[-1].end if score.notes else 0
+        start = min(end, max(0, round(start_s * rate / tick_samples)))
+        notes = score.notes
+    else:
+        start = bar * score.bar_ticks
+        end = start + score.bar_ticks
+        notes = score.notes_in_bar(bar)
+    audio = np.zeros(round((end - start) * tick_samples), dtype=np.float32)
+    for note in notes:
+        if note.end <= start:
+            continue
         first = round((max(start, note.start) - start) * tick_samples)
         last = round((min(end, note.end) - start) * tick_samples)
         seconds = np.arange(last - first) / rate

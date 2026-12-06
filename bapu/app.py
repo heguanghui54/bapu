@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 from PySide6.QtCore import QEvent, QProcess, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
@@ -99,6 +100,8 @@ class Window(QMainWindow):
         self.job_done = None
         self.cancelled = False
         self.playing = False
+        self.playback_source = "原音"
+        self.full_playback = None
         self.timer = QTimer(self)
         self.timer.setInterval(120)
         self.timer.timeout.connect(self.poll)
@@ -165,11 +168,14 @@ class Window(QMainWindow):
         editor_layout.addLayout(title_row)
 
         play_row = QHBoxLayout()
-        self.full_play = button("播放原音", self.play_recording)
+        self.full_play = button("播放全曲原音", self.play_recording)
         play_row.addWidget(self.full_play)
+        self.full_melody = button("播放全曲简谱", self.play_melody)
+        play_row.addWidget(self.full_melody)
         self.seek = QSlider(Qt.Orientation.Horizontal)
-        self.seek.setAccessibleName("原音播放起点")
+        self.seek.setAccessibleName("全曲播放位置")
         self.seek.valueChanged.connect(self.seek_changed)
+        self.seek.sliderReleased.connect(self.seek_playback)
         play_row.addWidget(self.seek, 1)
         self.time = label("00:00 / 00:00", "quiet")
         play_row.addWidget(self.time)
@@ -226,8 +232,8 @@ class Window(QMainWindow):
         self.bar_times = label("", "quiet")
         right.addWidget(self.bar_times)
         auditions = QHBoxLayout()
-        self.bar_original = button("试听原音", lambda: self.play_recording(bar_only=True))
-        self.bar_melody = button("试听简谱", self.play_melody)
+        self.bar_original = button("试听本节原音", lambda: self.play_recording(bar_only=True))
+        self.bar_melody = button("试听本节简谱", lambda: self.play_melody(bar_only=True))
         auditions.addWidget(self.bar_original)
         auditions.addWidget(self.bar_melody)
         right.addLayout(auditions)
@@ -310,8 +316,8 @@ class Window(QMainWindow):
             return
         self.file_title.setText(title)
         self.file_title.setToolTip(title)
-        self.seek.setRange(0, round(self.project.duration * 10))
-        self.seek_changed(self.seek.value())
+        self.full_melody.setEnabled(bool(self.score and self.score.notes))
+        self.update_timeline()
         self.review_badge.setVisible(bool(self.score))
         if self.score:
             score = self.score
@@ -422,10 +428,17 @@ class Window(QMainWindow):
             import sounddevice as sd
 
             stream = sd.get_stream()
-            if stream is None or not stream.active:
+            active = stream is not None and stream.active
+            if self.full_playback is not None and not self.seek.isSliderDown():
+                started, first, last = self.full_playback
+                position = min(last, first + monotonic() - started) if active else last
+                self.seek.setValue(round(position * 10))
+            if not active:
                 self.playing = False
+                self.full_playback = None
                 self.stop_button.setEnabled(False)
-                self.status.setText("试听结束")
+                if not self.busy():
+                    self.status.setText("播放结束")
 
     def job_status(self):
         try:
@@ -576,6 +589,7 @@ class Window(QMainWindow):
         self.stop_audio()
         self.project, self.dirty = project, dirty
         self.bar = 0
+        self.playback_source = "原音"
         self.seek.setValue(0)
         self.refresh()
         self.board.reveal(0)
@@ -614,6 +628,7 @@ class Window(QMainWindow):
                 return
 
             def analyzed(result):
+                self.stop_audio()
                 self.project.score = score_from_dict(result)
                 self.bar = 0
                 self.dirty = True
@@ -631,9 +646,41 @@ class Window(QMainWindow):
             self.dirty = True
             self.refresh()
 
+    def playback_duration(self) -> float:
+        if self.playback_source == "简谱" and self.score:
+            return self.score.playback_duration
+        return self.project.duration if self.project else 0
+
+    def update_timeline(self):
+        if self.playback_source == "简谱" and not (self.score and self.score.notes):
+            self.playback_source = "原音"
+            self.seek.setValue(0)
+        self.seek.setRange(0, round(self.playback_duration() * 10))
+        self.seek_changed(self.seek.value())
+
     def seek_changed(self, value):
-        if self.project:
-            self.time.setText(f"{clock(value / 10)} / {clock(self.project.duration)}")
+        self.time.setText(f"{self.playback_source} {clock(value / 10)} / {clock(self.playback_duration())}")
+
+    def seek_playback(self):
+        if self.full_playback is None:
+            return
+        if self.seek.value() >= self.seek.maximum():
+            self.stop_audio()
+            return
+        if self.playback_source == "简谱":
+            self.play_melody()
+        else:
+            self.play_recording()
+
+    def full_start(self, source: str) -> float:
+        self.stop_audio()
+        if self.playback_source != source:
+            self.playback_source = source
+            self.seek.setValue(0)
+            self.update_timeline()
+        if self.seek.value() >= self.seek.maximum():
+            self.seek.setValue(0)
+        return self.seek.value() / 10
 
     def play_recording(self, checked=False, *, bar_only=False):
         if not self.project:
@@ -641,29 +688,31 @@ class Window(QMainWindow):
         from bapu.audio import read_segment
 
         try:
-            start, end = self.seek.value() / 10, None
             if bar_only and self.score:
                 start = self.score.audio_time(self.bar * self.score.bar_ticks)
                 end = self.score.audio_time((self.bar + 1) * self.score.bar_ticks)
-            elif start >= self.project.duration:
-                self.seek.setValue(0)
-                start = 0
-            self.play(read_segment(self.project.audio, start, end),
-                      f"正在试听第 {self.bar + 1} 小节原音" if bar_only else "正在试听原音")
+                self.play(read_segment(self.project.audio, start, end), f"正在试听第 {self.bar + 1} 小节原音")
+            else:
+                start = self.full_start("原音")
+                self.play(read_segment(self.project.audio, start, None), "正在播放全曲原音", start=start)
         except (OSError, ValueError, RuntimeError) as exc:
             self.show_error("试听失败", exc)
 
-    def play_melody(self):
+    def play_melody(self, checked=False, *, bar_only=False):
         from bapu.audio import render_melody
 
-        if not self.score:
+        if not self.score or not self.score.notes:
             return
         try:
-            self.play(render_melody(self.score, self.bar), f"正在试听第 {self.bar + 1} 小节简谱")
+            if bar_only:
+                self.play(render_melody(self.score, self.bar), f"正在试听第 {self.bar + 1} 小节简谱")
+            else:
+                start = self.full_start("简谱")
+                self.play(render_melody(self.score, start_s=start), "正在播放全曲简谱", start=start)
         except (OSError, ValueError, RuntimeError) as exc:
             self.show_error("试听失败", exc)
 
-    def play(self, pcm, message):
+    def play(self, pcm, message, *, start=None):
         import sounddevice as sd
 
         samples, rate = pcm
@@ -675,6 +724,7 @@ class Window(QMainWindow):
         except sd.PortAudioError as exc:
             raise RuntimeError(str(exc)) from exc
         self.playing = True
+        self.full_playback = (monotonic(), start, start + len(samples) / rate) if start is not None else None
         self.stop_button.setEnabled(True)
         self.status.setText(message)
 
@@ -684,6 +734,7 @@ class Window(QMainWindow):
 
             sd.stop()
             self.playing = False
+            self.full_playback = None
             self.stop_button.setEnabled(False)
             self.status.setText("已停止试听")
 
@@ -699,6 +750,7 @@ class Window(QMainWindow):
         except ValueError as exc:
             self.show_error("无法应用修改", exc)
             return False
+        self.stop_audio()
         self.project.score = replace(updated, verified=False)
         self.dirty = True
         self.refresh()
