@@ -1,7 +1,7 @@
 """Timed lyric lines and optional word onsets on the original audio clock."""
 
 from bisect import bisect_left, bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
 import re
@@ -13,6 +13,7 @@ INLINE_TIME = re.compile(rf"<({TIME})>")
 CAPTION = re.compile(rf"^({TIME})\s+-->\s+({TIME})[^\n]*\n([^\n].*?(?=\n[ \t]*\n|\Z))",
                      re.MULTILINE | re.DOTALL)
 TAGS = re.compile(r"<[^>]*>")
+LEGACY_CJK = re.compile(r"[\u3400-\u9fff]")
 
 
 @dataclass(frozen=True)
@@ -23,9 +24,16 @@ class Line:
 
 
 @dataclass(frozen=True)
+class Word:
+    start_s: float
+    text: str
+
+
+@dataclass(frozen=True)
 class Lyrics:
     lines: list[Line]
     word_starts: list[float]
+    words: list[Word] = field(default_factory=list)
 
     def validate(self, duration: float):
         if not self.lines:
@@ -42,6 +50,9 @@ class Lyrics:
             if not isfinite(time) or not previous < time < duration or time < 0:
                 raise ValueError("逐字歌词时间轴无效")
             previous = time
+        if self.words and ([word.start_s for word in self.words] != self.word_starts
+                           or any(not isinstance(word.text, str) or not word.text.strip() for word in self.words)):
+            raise ValueError("逐字歌词时间和文字不匹配")
 
     def text_at(self, seconds: float) -> str:
         index = bisect_right(self.lines, seconds, key=lambda line: line.start_s) - 1
@@ -73,8 +84,9 @@ def timed_words(value: str, offset: float):
     markers = list(INLINE_TIME.finditer(value))
     for index, marker in enumerate(markers):
         last = markers[index + 1].start() if index + 1 < len(markers) else len(value)
-        if any(character.isalnum() for character in clean_text(value[marker.end():last])):
-            yield seconds(marker[1]) + offset
+        text = clean_text(value[marker.end():last])
+        if any(character.isalnum() for character in text):
+            yield Word(seconds(marker[1]) + offset, text)
 
 
 def read_lyrics(path: Path, duration: float) -> Lyrics:
@@ -85,7 +97,7 @@ def read_lyrics(path: Path, duration: float) -> Lyrics:
         text = content.decode("gb18030")
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     entries = {}
-    words = set()
+    words = {}
     suffix = path.suffix.lower()
     if suffix == ".lrc":
         shift = re.search(r"\[offset\s*:\s*([+-]?\d+)\]", text, re.IGNORECASE)
@@ -98,13 +110,15 @@ def read_lyrics(path: Path, duration: float) -> Lyrics:
             for time in starts:
                 start = seconds(time) + offset
                 entries[start] = (None, clean_text(raw))
-                words.update(timed_words(raw, start - seconds(starts[0])))
+                for word in timed_words(raw, start - seconds(starts[0])):
+                    words[word.start_s] = word
     elif suffix in (".srt", ".vtt"):
         for cue in CAPTION.finditer(text):
             first, last, raw = cue.groups()
             if clean_text(raw):
                 entries[seconds(first)] = (seconds(last), clean_text(raw))
-                words.update(timed_words(raw, 0))
+                for word in timed_words(raw, 0):
+                    words[word.start_s] = word
     else:
         raise ValueError("请选择 LRC、SRT 或 VTT 歌词时间轴文件")
     starts = sorted(start for start in entries if start < duration)
@@ -115,12 +129,27 @@ def read_lyrics(path: Path, duration: float) -> Lyrics:
             end = starts[index + 1] if index + 1 < len(starts) else duration
         if end > max(0, start):
             lines[max(0, start)] = Line(max(0, start), min(end, duration), lyric)
-    lyrics = Lyrics(list(lines.values()), sorted(time for time in words if 0 <= time < duration))
+    ordered = [words[time] for time in sorted(words) if 0 <= time < duration]
+    lyrics = Lyrics(list(lines.values()), [word.start_s for word in ordered], ordered)
     lyrics.validate(duration)
     return lyrics
 
 
 def lyrics_from_dict(data: dict, duration: float) -> Lyrics:
-    lyrics = Lyrics([Line(**line) for line in data["lines"]], list(data["word_starts"]))
+    lines = [Line(**line) for line in data["lines"]]
+    starts = list(data["word_starts"])
+    words = [Word(**word) for word in data.get("words", [])]
+    if starts and "words" not in data:
+        # Older projects saved bare timestamps. Recover text only for complete CJK rows.
+        for line in lines:
+            characters = LEGACY_CJK.findall(line.text)
+            first, last = bisect_left(starts, line.start_s), bisect_left(starts, line.end_s)
+            if (last - first != len(characters)
+                    or len(characters) != sum(character.isalnum() for character in line.text)):
+                break
+            words.extend(Word(time, char) for time, char in zip(starts[first:last], characters))
+        if [word.start_s for word in words] != starts:
+            words.clear()
+    lyrics = Lyrics(lines, starts, words)
     lyrics.validate(duration)
     return lyrics

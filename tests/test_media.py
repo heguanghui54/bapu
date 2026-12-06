@@ -17,9 +17,9 @@ from bapu.audio import (
 )
 from bapu.harmony import Change, Harmony
 from bapu.guitar import TUNING, tablature_bars
-from bapu.lyrics import read_lyrics
+from bapu.lyrics import lyrics_from_dict, read_lyrics
 from bapu.mixer import StemMixer
-from bapu.notation import ScoreBoard, measure_chords, symbols, write_pdf
+from bapu.notation import ScoreBoard, lyric_bars, measure_chords, symbols, write_pdf
 from bapu.score import Candidate, Note, Score, TPQ, quantize, write_midi
 
 
@@ -185,6 +185,49 @@ class MediaTests(unittest.TestCase):
             write_pdf(score, "吉他六线谱", score.bar_count(2.10), path,
                       harmony=harmony, tabs=tablature_bars(score, harmony, 2.10))
             self.assertTrue(path.read_bytes().startswith(b"%PDF-"))
+
+    def test_arpeggio_exposes_third_and_seventh_and_allows_strings_to_ring(self):
+        score = Score()
+        harmony = Harmony([Change(0, "Gm7"), Change(2, "G7")], [Change(0, "Gm")])
+        tabs = tablature_bars(score, harmony, 4)
+        self.assertEqual([pluck.pitch % 12 for pluck in tabs[0][:3]], [7, 10, 5])
+        self.assertEqual([pluck.pitch % 12 for pluck in tabs[1][:3]], [7, 11, 5])
+        self.assertGreater(tabs[0][0].end, tabs[0][1].tick)
+        self.assertTrue(all(pluck.end <= score.bar_ticks for pluck in tabs[0]))
+
+    def test_lyrics_are_set_once_at_source_onsets_and_survive_old_projects(self):
+        score = Score(notes=[Note(58, TPQ, 4 * TPQ, 0.52, 2.48), Note(62, 5 * TPQ, TPQ, 2.57, 2.92)])
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.lrc"
+            path.write_text("[00:00.52]<00:00.52>长<00:01.70>音<00:02.57>续\n", encoding="utf-8")
+            lyrics = read_lyrics(path, 3)
+        marks = lyric_bars(score, lyrics)
+        self.assertEqual([(mark.tick, mark.text, mark.on_note) for mark in marks[0]][0], (TPQ, "长", True))
+        self.assertEqual([(mark.text, mark.on_note) for mark in marks[0]], [("长", True), ("音", False)])
+        self.assertEqual([(mark.tick, mark.text) for mark in marks[1]], [(5 * TPQ, "续")])
+        self.assertTrue(symbols(score, 0)[-1].tie_out and symbols(score, 1)[0].tie_in)
+        legacy = lyrics_from_dict({"lines": [dict(start_s=0.52, end_s=3, text="长音续")],
+                                   "word_starts": [0.52, 1.70, 2.57]}, 3)
+        self.assertEqual(legacy.words, lyrics.words)
+
+    def test_melody_sustain_strengthens_the_same_sample_and_respects_real_gaps(self):
+        rate = 22050
+        note = Note(58, 0, 4 * TPQ)
+        score = Score(notes=[note])
+        sustained, _ = render_melody(score, rate=rate)
+        natural = np.zeros_like(sustained)
+        add_sample(natural, 0, rate, 58, 0, 2 * rate, 0, 91,
+                   np.linspace(1, 0, round(0.015 * rate))[:, None], tail=round(rate * RELEASE_SECONDS))
+        np.testing.assert_array_equal(sustained[:rate // 8], natural[:rate // 8])
+        late = slice(round(1.75 * rate), round(1.95 * rate))
+        self.assertGreater(np.linalg.norm(sustained[late]), 1.6 * np.linalg.norm(natural[late]))
+        score.notes = [Note(58, 0, TPQ, 0, 0.58), Note(60, TPQ + TPQ // 4, TPQ, 0.625, 1.0),
+                       Note(62, 2 * TPQ + TPQ // 2, TPQ, 1.25, 1.75)]
+        with patch("bapu.audio.add_sample", wraps=add_sample) as samples:
+            render_melody(score, rate=rate)
+        self.assertEqual(samples.call_count, 3)
+        self.assertEqual(samples.call_args_list[0].args[5], round(0.625 * rate))
+        self.assertEqual(samples.call_args_list[1].args[5], round(1.125 * rate))
 
     def test_full_score_renders_across_bars_and_seeks(self):
         score = Score(notes=[Note(60, 0, TPQ), Note(67, 8 * TPQ, TPQ)])

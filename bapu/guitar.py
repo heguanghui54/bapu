@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 from itertools import product
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import ceil
 import re
 
@@ -59,7 +59,7 @@ def pitch_class(note: str) -> int:
     return (NATURALS[note[0]] + note.count("#") - note.count("b")) % 12
 
 
-def chord_tones(symbol: str) -> tuple[set[int], set[int], int] | None:
+def chord_intervals(symbol: str) -> tuple[int, tuple[int, ...], int] | None:
     name = symbol.replace("♭", "b").replace("♯", "#").replace("Δ", "maj").replace("6/9", "69")
     parsed = SYMBOL.fullmatch(name)
     if not parsed:
@@ -71,6 +71,14 @@ def chord_tones(symbol: str) -> tuple[set[int], set[int], int] | None:
         return None
     tonic = pitch_class(root)
     bass = pitch_class(slash) if slash else tonic
+    return tonic, intervals, bass
+
+
+def chord_tones(symbol: str) -> tuple[set[int], set[int], int] | None:
+    chord = chord_intervals(symbol)
+    if chord is None:
+        return None
+    tonic, intervals, bass = chord
     allowed = {(tonic + interval) % 12 for interval in intervals} | {bass}
     # The unaltered fifth is optional in extended chords. Keep the thirds,
     # alterations, and upper extension that identify the chord.
@@ -136,18 +144,18 @@ def guitar_voicing(symbol: str) -> tuple[int, ...] | None:
 
 
 def chord_pulses(score: Score, harmony: Harmony, duration: float, step: int):
-    """Yield score ticks, stroke lengths and current frets, including offbeat changes."""
+    """Yield score ticks and current chords, including offbeat changes."""
     unit = min(GRID, step)
     changes = {max(0, round(score.tick_at(change.time_s) / unit) * unit): change.value
                for change in harmony.chords}
     end_tick = max(0, ceil(score.tick_at(duration)))
     ticks = sorted(set(range(0, end_tick, step)) | {tick for tick in changes if tick < end_tick})
-    frets = None
+    chord = "N"
     for tick, next_tick in zip(ticks, [*ticks[1:], end_tick]):
         changed = tick in changes
         if changed:
-            frets = guitar_voicing(changes[tick])
-        yield tick, next_tick, frets, changed
+            chord = changes[tick]
+        yield tick, next_tick, chord, changed
 
 
 @dataclass(frozen=True)
@@ -163,6 +171,20 @@ class Pluck:
         return TUNING[self.string] + self.fret
 
 
+@lru_cache(maxsize=512)
+def arpeggio_pattern(chord: str, frets: tuple[int, ...]) -> tuple[int, ...]:
+    pitches = {string: TUNING[string] + fret for string, fret in enumerate(frets) if fret >= 0}
+    bass = min(pitches, key=pitches.get)
+    tonic, intervals, _ = chord_intervals(chord)
+    pitches_by_tone = {pitch % 12: string for string, pitch in pitches.items() if string != bass}
+    color_intervals = [step for step in intervals if step not in (0, 7)]
+    guide = [pitches_by_tone[(tonic + step) % 12] for step in color_intervals
+             if (tonic + step) % 12 in pitches_by_tone and (tonic + step) % 12 != pitches[bass] % 12]
+    upper = [string for string in pitches if string not in (bass, *guide)]
+    ascending = (guide + upper) or [bass]
+    return (bass, *ascending[:3], bass, *ascending[3:], *reversed(ascending[:3]))
+
+
 def guitar_arpeggio(score: Score, harmony: Harmony, duration: float) -> list[Pluck]:
     """Choose the performed string and fret once for both TAB and playback."""
     pulses = list(chord_pulses(score, harmony, duration, score.beat_ticks // 2))
@@ -174,23 +196,26 @@ def guitar_arpeggio(score: Score, harmony: Harmony, duration: float) -> list[Plu
             next_change = tick
     result = []
     step = 0
-    for (tick, _, frets, changed), chord_end in zip(pulses, reversed(change_ends)):
+    for (tick, _, chord, changed), chord_end in zip(pulses, reversed(change_ends)):
+        frets = guitar_voicing(chord)
         if not frets:
             continue
-        if changed or tick % score.bar_ticks == 0:
+        if changed:
             step = 0
-        strings = [string for string, fret in enumerate(frets) if fret >= 0]
-        bass = min(strings, key=lambda string: TUNING[string] + frets[string])
-        others = [string for string in strings if string != bass] or [bass]
-        low, middle, high = others[0], others[len(others) // 2], others[-1]
-        pattern = (bass, low, middle, high, bass, middle, high, low)
+        pattern = arpeggio_pattern(chord, frets)
         string = pattern[step % len(pattern)]
         step += 1
-        end = min(chord_end, tick + score.beat_ticks)
+        end = min(chord_end, tick + 2 * score.beat_ticks)
         if not 0 <= score.audio_time(tick) < duration:
             continue
-        velocity = 82 if string == bass else 70 if tick % score.beat_ticks == 0 else 65
+        velocity = 85 if changed else 78 if string == pattern[0] else 73 if step in (2, 3) else 68
         result.append(Pluck(tick, end, string, frets[string], velocity))
+    next_pluck = {}
+    for index in range(len(result) - 1, -1, -1):
+        pluck = result[index]
+        end = min(pluck.end, next_pluck.get(pluck.string, pluck.end))
+        result[index] = replace(pluck, end=end)
+        next_pluck[pluck.string] = pluck.tick
     return result
 
 

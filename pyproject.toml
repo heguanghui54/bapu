@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bapu"
-version = "0.3.8"
+version = "0.3.9"
 description = "Offline audio transcription and numbered-notation editor"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"

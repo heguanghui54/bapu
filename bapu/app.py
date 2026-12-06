@@ -134,6 +134,12 @@ class Window(QMainWindow):
     def track_label(self) -> str:
         return TRACK_LABELS[self.project.active_track if self.project else MIX]
 
+    @property
+    def score_lyrics(self):
+        if self.project and self.project.active_track in (MIX, "vocals"):
+            return self.project.lyrics
+        return None
+
     def setup_ui(self):
         workspace = QWidget(objectName="workspace")
         outer = QVBoxLayout(workspace)
@@ -294,6 +300,7 @@ class Window(QMainWindow):
         score_options = QHBoxLayout()
         score_options.addWidget(self.follow_score)
         self.show_tab = QCheckBox("显示吉他六线谱")
+        self.show_tab.setChecked(True)
         self.show_tab.toggled.connect(self.update_tablature)
         score_options.addWidget(self.show_tab)
         score_options.addStretch()
@@ -458,7 +465,7 @@ class Window(QMainWindow):
         self.prev.setEnabled(self.bar > 0)
         self.next.setEnabled(self.bar < bars - 1)
         self.board.set_score(score, bars, self.bar, self.project.harmony, duration=self.project.duration,
-                             show_tab=self.show_tab.isChecked())
+                             show_tab=self.show_tab.isChecked(), lyrics=self.score_lyrics)
         self.bar_title.setText(f"第 {self.bar + 1} 小节")
         first = score.audio_time(self.bar * score.bar_ticks)
         last = score.audio_time((self.bar + 1) * score.bar_ticks)
@@ -1348,7 +1355,7 @@ class Window(QMainWindow):
             else:
                 tabs = tablature_bars(self.score, self.project.harmony, self.project.duration) if tablature else None
                 write_pdf(self.score, title, self.score.bar_count(self.project.duration), path,
-                          harmony=self.project.harmony, tabs=tabs)
+                          harmony=self.project.harmony, tabs=tabs, lyrics=self.score_lyrics)
             self.status.setText(f"已导出 · {path.name}")
         except (OSError, ValueError) as exc:
             self.show_error("导出失败", exc)

@@ -1,6 +1,6 @@
 """Numbered notation shared by the score editor and the PDF renderer."""
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QAbstractScrollArea
 
 from bapu.guitar import Pluck, finger_groups, guitar_voicing, tablature_bars
 from bapu.harmony import Harmony, key_name
+from bapu.lyrics import Lyrics
 from bapu.score import GRID, Score, TPQ
 
 KEY_NAMES = ("C", "D♭", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B")
@@ -23,6 +24,7 @@ MUTED = QColor("#526177")
 ACCENT = QColor("#304d9b")
 HARMONY_HEIGHT = 86
 TAB_HEIGHT = 91
+LYRIC_HEIGHT = 31
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,58 @@ class Symbol:
     tie_in: bool = False
     tie_out: bool = False
     edited: bool = False
+
+
+@dataclass(frozen=True)
+class LyricMark:
+    tick: float
+    text: str
+    on_note: bool
+
+
+def lyric_bars(score: Score, lyrics: Lyrics | None) -> dict[int, list[LyricMark]]:
+    if not lyrics or not lyrics.words or not score.notes:
+        return {}
+    words = lyrics.words
+    source_notes = sorted((note.source_start if note.source_start is not None else score.audio_time(note.start),
+                           note.start) for note in score.notes)
+    raw_ticks = [max(0, score.tick_at(word.start_s)) for word in words]
+    starts = [time for time, _ in source_notes]
+    matches = []
+    last_tick = -1
+    for index, word in enumerate(words):
+        time = word.start_s
+        before = max(time - 0.22, (words[index - 1].start_s + time) / 2) if index else time - 0.22
+        after = min(time + 0.22, (time + words[index + 1].start_s) / 2) if index + 1 < len(words) else time + 0.22
+        candidates = source_notes[bisect_left(starts, before):bisect_left(starts, after)]
+        match = min((entry for entry in candidates if entry[1] > last_tick),
+                    key=lambda entry: abs(entry[0] - time), default=None)
+        if match:
+            last_tick = match[1]
+            matches.append((index, last_tick))
+
+    # Keep an unmatched word on the imported clock, adjusted between neighboring matched onsets.
+    by_index = dict(matches)
+    result = {}
+    match_indexes = [index for index, _ in matches]
+    for index, word in enumerate(words):
+        if index in by_index:
+            tick = by_index[index]
+        else:
+            insertion = bisect_left(match_indexes, index)
+            if 0 < insertion < len(matches):
+                left, first = matches[insertion - 1]
+                right, last = matches[insertion]
+                fraction = (word.start_s - words[left].start_s) / (words[right].start_s - words[left].start_s)
+                estimate = first + (last - first) * fraction
+                tick = max(first + 0.01, min(last - 0.01, estimate))
+            else:
+                tick = raw_ticks[index]
+                if matches:
+                    neighbor, linked = matches[0 if insertion == 0 else -1]
+                    tick = max(0, tick + linked - raw_ticks[neighbor])
+        result.setdefault(int(tick // score.bar_ticks), []).append(LyricMark(tick, word.text, index in by_index))
+    return result
 
 
 def split_interval(start: int, end: int, bar_start: int, beat_ticks: int, note=None) -> list[Symbol]:
@@ -202,12 +256,13 @@ def draw_tablature(painter: QPainter, plucks: list[Pluck], x_at, top: float,
 
 def draw_measure(painter: QPainter, rect: QRectF, score: Score, bar: int, selected=False, show_edits=False, *,
                  harmony: Harmony | None = None, tab: list[Pluck] | None = None,
-                 play_tick: float | None = None) -> None:
+                 lyrics: list[LyricMark] | None = None, play_tick: float | None = None) -> None:
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.translate(rect.left(), rect.top())
     extra = HARMONY_HEIGHT if harmony else 0
-    height = 102 + extra + (TAB_HEIGHT if tab is not None else 0)
+    lyric_extra = LYRIC_HEIGHT if lyrics is not None else 0
+    height = 102 + extra + lyric_extra + (TAB_HEIGHT if tab is not None else 0)
     painter.scale(rect.width() / 400, rect.height() / height)
     painter.setPen(QPen(ACCENT if play_tick is not None else QColor("#d5dfe9"), 1))
     background = QColor("#eaf0ff") if selected or play_tick is not None else QColor("#ffffff")
@@ -223,14 +278,37 @@ def draw_measure(painter: QPainter, rect: QRectF, score: Score, bar: int, select
     beginning, width = 16, 368
     center = 54 + extra
     events = symbols(score, bar)
-    units = [max(GRID, event.duration) for event in events]
+    marks = {}
+    for mark in lyrics or ():
+        marks.setdefault(mark.tick, []).append(mark)
+    bar_end = (bar + 1) * score.bar_ticks
+    ticks = sorted({event.tick for event in events} | marks.keys())
+    ticks.append(bar_end)
+    units = [max(GRID, last - first) for first, last in zip(ticks, ticks[1:])]
+    metrics = QFontMetricsF(notation_font(16))
+    minima = [max(17, min(85, metrics.horizontalAdvance("".join(mark.text for mark in marks.get(tick, ()))) + 4))
+              for tick in ticks[:-1]]
+    reserve = min(1, width * 0.83 / sum(minima))
+    flexible = width - reserve * sum(minima)
     unit_total = sum(units)
-    # Give short symbols room on paper and allocate the rest in duration order.
-    cell_min = min(17, width / len(events) * 0.72)
-    flexible = width - cell_min * len(events)
-    ticks, centers = [], []
-    for event, unit in zip(events, units):
-        cell_width = cell_min + flexible * unit / unit_total
+    columns = {}
+    centers = []
+    for tick, minimum, unit in zip(ticks, minima, units):
+        cell_width = minimum * reserve + flexible * unit / unit_total
+        left_center = beginning + min(cell_width, max(25, minimum)) / 2
+        columns[tick] = cell_width, left_center
+        centers.append(left_center)
+        beginning += cell_width
+    centers.append(beginning)
+
+    def x_at(tick):
+        index = min(len(ticks) - 2, bisect_right(ticks, tick) - 1)
+        fraction = (tick - ticks[index]) / (ticks[index + 1] - ticks[index])
+        return centers[index] + fraction * (centers[index + 1] - centers[index])
+
+    for event in events:
+        cell_width, left_center = columns[event.tick]
+        right = x_at(event.tick + event.duration)
         color = ACCENT if show_edits and event.edited else INK
         painter.setBrush(color)
         painter.setPen(QPen(color, 1.3))
@@ -242,9 +320,6 @@ def draw_measure(painter: QPainter, rect: QRectF, score: Score, bar: int, select
             tonic = harmony.tonic_at(score.audio_time(event.tick)) if harmony else score.key_pc
             octave, tone_index = divmod(event.pitch - (60 + tonic), 12)
             tone = TONES[tone_index]
-        left_center = beginning + (min(cell_width, 25) / 2)
-        ticks.append(event.tick)
-        centers.append(left_center)
         if tone[0] in "♭♯":
             painter.setFont(notation_font(max(7, int(size * 0.65))))
             painter.drawText(QRectF(left_center - size * 0.9, center - 13, size * 0.75, 17),
@@ -264,46 +339,55 @@ def draw_measure(painter: QPainter, rect: QRectF, score: Score, bar: int, select
                              QRectF(left_center - size * 0.27, y, size * 0.54, 0).topRight())
         dashes = max(0, base // TPQ - 1)
         for index in range(dashes):
-            x = beginning + (index + 1) * cell_width / (dashes + 1)
-            painter.drawRect(QRectF(x, center, min(12, cell_width / (dashes + 1) * 0.6), 1))
+            x = left_center + (index + 1) * (right - left_center) / (dashes + 1)
+            painter.drawRect(QRectF(x - 4, center, min(12, (right - left_center) / (dashes + 1) * 0.6), 1))
         if dotted:
-            x = beginning + cell_width - 4 if dashes else left_center + size * 0.46
+            x = right - 5 if dashes else left_center + size * 0.46
             painter.drawEllipse(QRectF(x, center + 1, 2, 2))
         for index in range(abs(octave)):
             y = center - 17 - index * 3 if octave > 0 else center + 16 + underlines * 3 + index * 3
             painter.drawEllipse(QRectF(left_center - 1, y, 2, 2))
         if event.tie_out or event.tie_in:
             path = QPainterPath()
-            if event.tie_in:
-                path.moveTo(beginning, center - 19)
-                path.quadTo((beginning + left_center) / 2, center - 28, left_center, center - 24)
+            y = center - 19 - max(0, octave) * 3
+            if event.tie_in and event.tick == ticks[0]:
+                path.moveTo(12, y - 6)
+                path.quadTo((12 + left_center) / 2, y - 8, left_center, y)
             if event.tie_out:
-                path.moveTo(left_center, center - 24)
-                path.quadTo(beginning + cell_width * 0.7, center - 30, beginning + cell_width, center - 19)
+                path.moveTo(left_center, y)
+                if event.tick + event.duration == bar_end:
+                    path.quadTo((left_center + right) / 2, y - 9, right, y - 6)
+                else:
+                    path.quadTo((left_center + right) / 2, y - 12, right, y)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(path)
-        beginning += cell_width
-    if harmony or tab is not None or play_tick is not None:
-        ticks.append((bar + 1) * score.bar_ticks)
-        centers.append(beginning)
-
-        def x_at(tick):
-            index = min(len(ticks) - 2, bisect_right(ticks, tick) - 1)
-            fraction = (tick - ticks[index]) / (ticks[index + 1] - ticks[index])
-            return centers[index] + fraction * (centers[index + 1] - centers[index])
-
-        if harmony:
-            draw_chords(painter, measure_chords(harmony, score, bar), x_at)
-        if tab is not None:
-            draw_tablature(painter, tab, x_at, 104 + extra, score.beat_ticks, background)
-        if play_tick is not None:
-            painter.fillRect(QRectF(x_at(play_tick) - 4, height - 8, 8, 3), ACCENT)
+    for tick, labels in marks.items():
+        _, x = columns[tick]
+        index = bisect_left(ticks, tick)
+        left_gap = x - centers[index - 1] if index else x * 2
+        available = max(10, min(left_gap, centers[index + 1] - x) - 1)
+        text = "".join(label.text for label in labels)
+        font_size = min(16, max(8, int(16 * available / max(1, metrics.horizontalAdvance(text)))))
+        on_note = all(label.on_note for label in labels)
+        painter.setFont(notation_font(font_size))
+        painter.setPen(INK if on_note else MUTED)
+        if not on_note:
+            painter.drawLine(QPointF(x, center + 33), QPointF(x, center + 37))
+        painter.drawText(QRectF(x - 100, center + 39, 200, 22), Qt.AlignmentFlag.AlignCenter, text)
+    if harmony:
+        draw_chords(painter, measure_chords(harmony, score, bar), x_at)
+    if tab is not None:
+        draw_tablature(painter, tab, x_at, 104 + extra + lyric_extra, score.beat_ticks, background)
+    if play_tick is not None:
+        painter.fillRect(QRectF(x_at(play_tick) - 4, height - 8, 8, 3), ACCENT)
     painter.restore()
 
 
 def write_pdf(score: Score, title: str, bars: int, path: Path, *, harmony: Harmony | None = None,
-              tabs: dict[int, list[Pluck]] | None = None) -> None:
+              tabs: dict[int, list[Pluck]] | None = None, lyrics: Lyrics | None = None) -> None:
     score.validate()
+    words_by_bar = lyric_bars(score, lyrics)
+    bars = max(bars, max(words_by_bar, default=-1) + 1)
     with NamedTemporaryFile(prefix=".bapu-", suffix=".pdf", dir=path.parent, delete=False) as file:
         temporary = Path(file.name)
     try:
@@ -320,6 +404,8 @@ def write_pdf(score: Score, title: str, bars: int, path: Path, *, harmony: Harmo
             scale = page.width() / 550
             page_height = page.height() / scale
             measure_height = 102 + (HARMONY_HEIGHT if harmony else 0) + (TAB_HEIGHT if tabs is not None else 0)
+            if words_by_bar:
+                measure_height += LYRIC_HEIGHT
             row_height = 69 if measure_height == 102 else round(measure_height * 271 / 400) + 5
             rows = int((page_height - 96) / row_height)
             per_page = 2 * rows
@@ -343,7 +429,8 @@ def write_pdf(score: Score, title: str, bars: int, path: Path, *, harmony: Harmo
                 for index in range(min(per_page, bars - start)):
                     bar = start + index
                     draw_measure(painter, QRectF((index % 2) * 279, 62 + (index // 2) * row_height, 271, row_height - 5),
-                                 score, bar, harmony=harmony, tab=tabs.get(bar, []) if tabs is not None else None)
+                                 score, bar, harmony=harmony, tab=tabs.get(bar, []) if tabs is not None else None,
+                                 lyrics=words_by_bar.get(bar, []) if words_by_bar else None)
                 painter.setPen(MUTED)
                 painter.drawText(QRectF(0, page_height - 22, 550, 16), Qt.AlignmentFlag.AlignRight,
                                  f"{start // per_page + 1} / {(bars + per_page - 1) // per_page}")
@@ -364,6 +451,7 @@ class ScoreBoard(QAbstractScrollArea):
         self.score = None
         self.harmony = None
         self.tabs = None
+        self.words_by_bar = {}
         self.play_tick = None
         self.bars = 0
         self.selected = 0
@@ -378,7 +466,8 @@ class ScoreBoard(QAbstractScrollArea):
         return max(1, min(3, self.viewport().width() // 270))
 
     def row_height(self):
-        return 112 + (HARMONY_HEIGHT if self.harmony else 0) + (TAB_HEIGHT if self.tabs is not None else 0)
+        return (112 + (HARMONY_HEIGHT if self.harmony else 0) + (TAB_HEIGHT if self.tabs is not None else 0)
+                + (LYRIC_HEIGHT if self.words_by_bar else 0))
 
     def update_range(self):
         rows = (self.bars + self.columns() - 1) // self.columns()
@@ -386,9 +475,11 @@ class ScoreBoard(QAbstractScrollArea):
         self.verticalScrollBar().setPageStep(self.viewport().height())
 
     def set_score(self, score: Score | None, bars: int, selected: int, harmony: Harmony | None = None,
-                  *, duration: float = 0, show_tab: bool = False):
+                  *, duration: float = 0, show_tab: bool = False, lyrics: Lyrics | None = None):
         self.score, self.bars, self.selected, self.harmony = score, bars, selected, harmony
         self.tabs = tablature_bars(score, harmony, duration) if show_tab and score and harmony else None
+        self.words_by_bar = lyric_bars(score, lyrics) if score else {}
+        self.bars = max(self.bars, max(self.words_by_bar, default=-1) + 1)
         self.update_range()
         self.viewport().update()
 
@@ -429,6 +520,7 @@ class ScoreBoard(QAbstractScrollArea):
             draw_measure(painter, QRectF(7 + width * (bar % columns), 7 + height * (bar // columns) - offset,
                                          width - 9, height - 10), self.score, bar, bar == self.selected, True,
                          harmony=self.harmony, tab=self.tabs.get(bar, []) if self.tabs is not None else None,
+                         lyrics=self.words_by_bar.get(bar, []) if self.words_by_bar else None,
                          play_tick=tick if playing else None)
 
     def mousePressEvent(self, event):

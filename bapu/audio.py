@@ -7,9 +7,9 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from bapu.guitar import TUNING, chord_pulses, guitar_arpeggio
+from bapu.guitar import TUNING, chord_pulses, guitar_arpeggio, guitar_voicing
 from bapu.harmony import Harmony
-from bapu.score import Note, Score, TPQ
+from bapu.score import GRID, Note, Score, TPQ
 
 INSTRUMENTS = {
     0: "三角钢琴",
@@ -23,6 +23,8 @@ INSTRUMENTS = {
 }
 RELEASE_SECONDS = 0.36
 GUITAR_PROGRAM = 25
+DECAYING_PROGRAMS = (0, 24, 25, 27, 33)
+DUET_MELODY_GAIN = 1.24
 NATIVE_AUDIO_FORMATS = {
     ".mp3": ("MPEG", "MP3"),
     ".flac": ("FLAC",),
@@ -139,7 +141,28 @@ def sound_bank():
     return open_bank(files("bapu").joinpath("sounds", "GeneralUser-GS.sf2").read_bytes())
 
 
-def add_sample(audio, first, rate, pitch, onset, offset, program, velocity, fade, *, tail, gain=1.0):
+def support_sustain(samples, held, rate):
+    """Support the existing sample as it decays, with no additional attack."""
+    block = max(1, round(rate * 0.04))
+    frames = np.arange(0, len(samples), block)
+    energy = np.add.reduceat(np.sum(samples * samples, axis=1), frames)
+    length = np.diff(np.r_[frames, len(samples)])
+    rms = np.sqrt(energy / (2 * length))
+    reference = np.max(rms[:4])
+    seconds = (frames + length / 2) / rate
+    build = np.clip((seconds - 0.14) / 0.19, 0, 1)
+    target = reference * 0.68 / (1 + 0.17 * seconds)
+    correction = np.clip(target / np.maximum(rms, max(1e-5, reference * 0.012)), 1, 6)
+    gains = 1 + build * (correction - 1)
+    # The release follows the gain at note-off, so the sample can decay naturally.
+    release_gain = np.interp(held, frames + length / 2, gains)
+    steady = frames + length / 2 < held
+    points = np.r_[0, (frames + length / 2)[steady], held]
+    envelope = np.interp(np.arange(len(samples)), points, np.r_[1, gains[steady], release_gain])
+    samples *= envelope[:, None]
+
+
+def add_sample(audio, first, rate, pitch, onset, offset, program, velocity, fade, *, tail, gain=1.0, sustain=False):
     from bapu._soundfont import render_note
 
     held = max(1, offset - onset)
@@ -148,6 +171,8 @@ def add_sample(audio, first, rate, pitch, onset, offset, program, velocity, fade
         return
     note_audio = np.empty((held + tail, 2), dtype=np.float32)
     render_note(sound_bank(), rate, program, pitch, velocity / 127, held, note_audio)
+    if sustain and program in DECAYING_PROGRAMS and held >= round(0.24 * rate):
+        support_sustain(note_audio, held, rate)
     note_audio[-len(fade):] *= fade
     excerpt = note_audio[left - onset:right - onset]
     if gain != 1:
@@ -159,6 +184,24 @@ def note_velocity(score: Score, note: Note) -> int:
     beat, subdivision = divmod(note.start % score.bar_ticks, score.beat_ticks)
     velocity = 86 if beat == 0 and subdivision == 0 else 78 if subdivision == 0 else 70
     return velocity + (5 if note.length >= score.beat_ticks else 0)
+
+
+def add_melody(audio, first, rate, score, program, fade, time_at, *, gain=1.0):
+    for index, note in enumerate(score.notes):
+        onset, offset = time_at(note.start), time_at(note.end)
+        tail = RELEASE_SECONDS
+        if index + 1 < len(score.notes):
+            following = score.notes[index + 1]
+            next_onset = time_at(following.start)
+            # Reconnect rounding gaps only when the recording supports a connected phrase.
+            if (0 < next_onset - offset <= 0.16 and following.start - note.end <= GRID
+                    and not note.edited and not following.edited and note.source_end is not None
+                    and following.source_start is not None and following.source_start - note.source_end <= 0.065):
+                offset = next_onset
+            if following.pitch == note.pitch:
+                tail = min(tail, max(0, next_onset - offset) + 0.055)
+        add_sample(audio, first, rate, note.pitch, round(onset * rate), round(offset * rate), program,
+                   note_velocity(score, note), fade, tail=round(rate * tail), gain=gain, sustain=True)
 
 
 def render_melody(score: Score, bar: int | None = None, rate: int = 44100, *,
@@ -178,23 +221,22 @@ def render_melody(score: Score, bar: int | None = None, rate: int = 44100, *,
     audio = np.zeros((last - first, 2), dtype=np.float32)
     fade_frames = max(1, min(tail, round(rate * 0.015)))
     fade = np.linspace(1, 0, fade_frames, dtype=np.float32)[:, None]
-    for note in score.notes:
-        add_sample(audio, first, rate, note.pitch, round(note.start * tick_samples), round(note.end * tick_samples),
-                   program, note_velocity(score, note), fade, tail=tail)
+    add_melody(audio, first, rate, score, program, fade, lambda tick: tick * 60 / (score.bpm * TPQ))
     np.clip(audio, -0.98, 0.98, out=audio)
     return audio, rate
 
 
 def guitar_strokes(score: Score, harmony: Harmony, duration: float):
     """Yield one strum per beat, plus chord changes that fall between beats."""
-    for tick, next_tick, frets, _changed in chord_pulses(score, harmony, duration, score.beat_ticks):
+    for tick, next_tick, chord, _changed in chord_pulses(score, harmony, duration, score.beat_ticks):
+        frets = guitar_voicing(chord)
         if not frets:
             continue
         onset = score.audio_time(tick)
         interval = score.audio_time(next_tick) - onset
         if onset < 0 or onset >= duration or interval <= 0:
             continue
-        held = min(interval, (score.audio_time(tick + score.beat_ticks) - onset) * 0.78)
+        held = min(interval, (score.audio_time(tick + score.beat_ticks) - onset) * 0.96)
         velocity = 81 if tick % score.bar_ticks == 0 else 68 if tick % score.beat_ticks == 0 else 64
         pitches = tuple(pitch + fret for pitch, fret in zip(TUNING, frets) if fret >= 0)
         yield onset, min(duration, onset + held), velocity, pitches
@@ -214,7 +256,7 @@ def render_arrangement(score: Score, harmony: Harmony, duration: float, *, start
     first = min(round(duration * rate), max(0, round(start_s * rate)))
     audio = np.zeros((round(duration * rate) - first, 2), dtype=np.float32)
     fade = np.linspace(1, 0, max(1, round(rate * 0.015)), dtype=np.float32)[:, None]
-    guitar_gain = (0.90 if melody else 1.12) if tablature else (0.42 if melody else 0.65)
+    guitar_gain = (0.66 if melody else 1.12) if tablature else (0.31 if melody else 0.65)
     for onset, offset, velocity, pitches in strokes:
         stagger = min(0.009, (offset - onset) / (2 * len(pitches)))
         for string, pitch in enumerate(pitches):
@@ -222,10 +264,7 @@ def render_arrangement(score: Score, harmony: Harmony, duration: float, *, start
                        GUITAR_PROGRAM, velocity - min(9, string * 2), fade, tail=round(0.13 * rate),
                        gain=guitar_gain)
     if melody:
-        for note in score.notes:
-            add_sample(audio, first, rate, note.pitch, round(score.audio_time(note.start) * rate),
-                       round(score.audio_time(note.end) * rate), program, note_velocity(score, note), fade,
-                       tail=round(RELEASE_SECONDS * rate), gain=0.86)
+        add_melody(audio, first, rate, score, program, fade, score.audio_time, gain=DUET_MELODY_GAIN)
     if len(audio) >= len(fade):
         audio[-len(fade):] *= fade
     np.clip(audio, -0.98, 0.98, out=audio)
