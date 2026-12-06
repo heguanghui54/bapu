@@ -34,6 +34,7 @@ class Lyrics:
     lines: list[Line]
     word_starts: list[float]
     words: list[Word] = field(default_factory=list)
+    fixed_word_starts: list[float] = field(default_factory=list)
 
     def validate(self, duration: float):
         if not self.lines:
@@ -53,6 +54,9 @@ class Lyrics:
         if self.words and ([word.start_s for word in self.words] != self.word_starts
                            or any(not isinstance(word.text, str) or not word.text.strip() for word in self.words)):
             raise ValueError("逐字歌词时间和文字不匹配")
+        if (self.fixed_word_starts != sorted(set(self.fixed_word_starts))
+                or not set(self.fixed_word_starts) <= {word.start_s for word in self.words}):
+            raise ValueError("固定字位必须对应逐字歌词时间轴")
 
     def text_at(self, seconds: float) -> str:
         index = bisect_right(self.lines, seconds, key=lambda line: line.start_s) - 1
@@ -150,6 +154,6 @@ def lyrics_from_dict(data: dict, duration: float) -> Lyrics:
             words.extend(Word(time, char) for time, char in zip(starts[first:last], characters))
         if [word.start_s for word in words] != starts:
             words.clear()
-    lyrics = Lyrics(lines, starts, words)
+    lyrics = Lyrics(lines, starts, words, list(data.get("fixed_word_starts", [])))
     lyrics.validate(duration)
     return lyrics

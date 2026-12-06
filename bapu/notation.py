@@ -42,12 +42,14 @@ class LyricMark:
     tick: float
     text: str
     on_note: bool
+    continues_note: bool = False
 
 
 def lyric_bars(score: Score, lyrics: Lyrics | None) -> dict[int, list[LyricMark]]:
     if not lyrics or not lyrics.words or not score.notes:
         return {}
     words = lyrics.words
+    fixed = set(lyrics.fixed_word_starts)
     source_notes = sorted((note.source_start if note.source_start is not None else score.audio_time(note.start),
                            note.start) for note in score.notes)
     raw_ticks = [max(0, score.tick_at(word.start_s)) for word in words]
@@ -56,6 +58,8 @@ def lyric_bars(score: Score, lyrics: Lyrics | None) -> dict[int, list[LyricMark]
     last_tick = -1
     for index, word in enumerate(words):
         time = word.start_s
+        if time in fixed:
+            continue
         before = max(time - 0.22, (words[index - 1].start_s + time) / 2) if index else time - 0.22
         after = min(time + 0.22, (time + words[index + 1].start_s) / 2) if index + 1 < len(words) else time + 0.22
         candidates = source_notes[bisect_left(starts, before):bisect_left(starts, after)]
@@ -69,9 +73,21 @@ def lyric_bars(score: Score, lyrics: Lyrics | None) -> dict[int, list[LyricMark]
     by_index = dict(matches)
     result = {}
     match_indexes = [index for index, _ in matches]
+    note_ticks = [note.start for note in score.notes]
     for index, word in enumerate(words):
+        continues_note = False
         if index in by_index:
             tick = by_index[index]
+        elif word.start_s in fixed:
+            # A checked syllable boundary is independent of note-ons and their quantization.
+            tick = raw_ticks[index]
+            insertion = bisect_left(match_indexes, index)
+            if insertion:
+                tick = max(matches[insertion - 1][1] + 0.01, tick)
+            if insertion < len(matches):
+                tick = min(matches[insertion][1] - 0.01, tick)
+            note_index = bisect_right(note_ticks, tick) - 1
+            continues_note = (note_index >= 0 and score.notes[note_index].start < tick < score.notes[note_index].end)
         else:
             insertion = bisect_left(match_indexes, index)
             if 0 < insertion < len(matches):
@@ -85,7 +101,8 @@ def lyric_bars(score: Score, lyrics: Lyrics | None) -> dict[int, list[LyricMark]
                 if matches:
                     neighbor, linked = matches[0 if insertion == 0 else -1]
                     tick = max(0, tick + linked - raw_ticks[neighbor])
-        result.setdefault(int(tick // score.bar_ticks), []).append(LyricMark(tick, word.text, index in by_index))
+        result.setdefault(int(tick // score.bar_ticks), []).append(
+            LyricMark(tick, word.text, index in by_index, continues_note))
     return result
 
 
@@ -370,9 +387,13 @@ def draw_measure(painter: QPainter, rect: QRectF, score: Score, bar: int, select
         font_size = min(16, max(8, int(16 * available / max(1, metrics.horizontalAdvance(text)))))
         on_note = all(label.on_note for label in labels)
         painter.setFont(notation_font(font_size))
-        painter.setPen(INK if on_note else MUTED)
+        continuation = all(label.continues_note for label in labels)
+        painter.setPen(INK if on_note or continuation else MUTED)
         if not on_note:
-            painter.drawLine(QPointF(x, center + 33), QPointF(x, center + 37))
+            if continuation:
+                painter.setPen(QPen(ACCENT, 0.9))
+            painter.drawLine(QPointF(x, center + (30 if continuation else 33)), QPointF(x, center + 37))
+            painter.setPen(INK if continuation else MUTED)
         painter.drawText(QRectF(x - 100, center + 39, 200, 22), Qt.AlignmentFlag.AlignCenter, text)
     if harmony:
         draw_chords(painter, measure_chords(harmony, score, bar), x_at)

@@ -1,3 +1,4 @@
+from dataclasses import asdict, replace
 from pathlib import Path
 from io import BytesIO
 from tempfile import TemporaryDirectory
@@ -209,6 +210,11 @@ class MediaTests(unittest.TestCase):
         legacy = lyrics_from_dict({"lines": [dict(start_s=0.52, end_s=3, text="长音续")],
                                    "word_starts": [0.52, 1.70, 2.57]}, 3)
         self.assertEqual(legacy.words, lyrics.words)
+        fixed = replace(lyrics, fixed_word_starts=[1.70])
+        mark = lyric_bars(score, lyrics_from_dict(asdict(fixed), 3))[0][1]
+        self.assertEqual((mark.tick, mark.text, mark.on_note, mark.continues_note),
+                         (score.tick_at(1.70), "音", False, True))
+        self.assertEqual(sum(note.start == mark.tick for note in score.notes), 0)
 
     def test_melody_sustain_strengthens_the_same_sample_and_respects_real_gaps(self):
         rate = 22050
