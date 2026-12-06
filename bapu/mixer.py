@@ -17,9 +17,11 @@ class StemMixer:
     OUTPUT_FRAMES = 1024
 
     def __init__(self, tracks: dict[str, Path], selected: set[str], start: float, *,
-                 accompaniment: Callable[[int, int, int], np.ndarray] | None = None):
+                 accompaniment: Callable[[int, int, int], np.ndarray] | None = None,
+                 accompaniment_gain: float = 1.0):
         self.tracks = tracks
         self.accompaniment = accompaniment
+        self.accompaniment_gain = accompaniment_gain
         self.start = start
         self.rate = 0
         self.frame = 0
@@ -42,7 +44,12 @@ class StemMixer:
     def select(self, selected: set[str]):
         self.selection = tuple(float(name in selected) for name in self.tracks)
         if self.accompaniment is not None:
-            self.selection += (1.0,)
+            self.selection += (self.accompaniment_gain,)
+
+    def set_accompaniment_gain(self, gain: float):
+        self.accompaniment_gain = gain
+        if self.accompaniment is not None:
+            self.selection = (*self.selection[:-1], gain)
 
     @property
     def position(self) -> float:
@@ -128,11 +135,14 @@ class StemMixer:
                 samples = self.block[index, self.offset:self.offset + count]
                 changing = min(count, max(0, fade - written)) if before != after else 0
                 if changing:
-                    ramp = self.fade[written:written + changing] if after else 1 - self.fade[written:written + changing]
+                    ramp = before + (after - before) * self.fade[written:written + changing]
                     np.multiply(samples[:changing], ramp, out=self.scratch[:changing])
                     output[:changing] += self.scratch[:changing]
-                if after:
+                if after == 1:
                     output[changing:] += samples[changing:]
+                elif after:
+                    np.multiply(samples[changing:], after, out=self.scratch[changing:count])
+                    output[changing:] += self.scratch[changing:count]
             self.frame += count
             self.offset += count
             written = end
@@ -142,7 +152,13 @@ class StemMixer:
             self.gains = selected
         if time_info is not None and time_info.outputBufferDacTime > 0:
             self.output_blocks = (*self.output_blocks[-31:], (time_info.outputBufferDacTime, first, written))
-        np.clip(out, -1, 1, out=out)
+        if self.accompaniment is not None:
+            # Keep peaks smooth when a strong strum coincides with a vocal transient.
+            loud = np.abs(out) > 0.88
+            peaks = out[loud]
+            out[loud] = np.copysign(0.88 + 0.11 * np.tanh((np.abs(peaks) - 0.88) / 0.11), peaks)
+        else:
+            np.clip(out, -1, 1, out=out)
         if self.frame >= self.end:
             raise sd.CallbackStop
 

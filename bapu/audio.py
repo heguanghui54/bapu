@@ -1,6 +1,7 @@
 """Decode audio imports and play the unified score."""
 
 from bisect import bisect_left
+from dataclasses import dataclass
 from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
@@ -11,6 +12,7 @@ import soundfile as sf
 from bapu.guitar import TUNING, chord_pulses, guitar_arpeggio, guitar_voicing
 from bapu.harmony import Harmony
 from bapu.score import GRID, Note, Score, TPQ
+from bapu.strum import add_recorded_strum
 
 INSTRUMENTS = {
     0: "三角钢琴",
@@ -232,9 +234,18 @@ def render_melody(score: Score, bar: int | None = None, rate: int = 44100, *,
     return audio, rate
 
 
+@dataclass(frozen=True)
+class GuitarStroke:
+    onset: float
+    offset: float
+    velocity: int
+    strings: tuple[tuple[int, int], ...]
+    upstroke: bool | None = None
+
+
 def guitar_strokes(score: Score, harmony: Harmony, duration: float):
-    """Yield one strum per beat, plus chord changes that fall between beats."""
-    for tick, next_tick, chord, _changed in chord_pulses(score, harmony, duration, score.beat_ticks):
+    """Play accented downstrokes and lighter offbeat upstrokes within each chord."""
+    for tick, next_tick, chord, changed in chord_pulses(score, harmony, duration, score.beat_ticks):
         frets = guitar_voicing(chord)
         if not frets:
             continue
@@ -242,16 +253,24 @@ def guitar_strokes(score: Score, harmony: Harmony, duration: float):
         interval = score.audio_time(next_tick) - onset
         if onset < 0 or onset >= duration or interval <= 0:
             continue
-        held = min(interval, (score.audio_time(tick + score.beat_ticks) - onset) * 0.96)
-        velocity = 81 if tick % score.bar_ticks == 0 else 68 if tick % score.beat_ticks == 0 else 64
-        pitches = tuple(pitch + fret for pitch, fret in zip(TUNING, frets) if fret >= 0)
-        yield onset, min(duration, onset + held), velocity, pitches
+        strings = tuple((string, TUNING[string] + fret) for string, fret in enumerate(frets) if fret >= 0)
+        beat, subdivision = divmod(tick % score.bar_ticks, score.beat_ticks)
+        offbeat = score.audio_time(tick + score.beat_ticks // 2)
+        end = min(duration, onset + interval)
+        upstroke = subdivision == 0 and beat % 2 == 1 and end - offbeat >= 0.075
+        velocity = 94 if changed or (beat == 0 and subdivision == 0) else 86 if subdivision == 0 else 78
+        if upstroke:
+            yield GuitarStroke(onset, offbeat, velocity, strings, False)
+            yield GuitarStroke(offbeat, offbeat + (end - offbeat) * .80, 67, tuple(reversed(strings[-4:])), True)
+        else:
+            yield GuitarStroke(onset, onset + (end - onset) * .94, velocity, strings, False)
 
 
 def guitar_events(score: Score, harmony: Harmony, duration: float, tablature: bool):
     if tablature:
-        strokes = [(score.audio_time(pluck.tick), min(duration, score.audio_time(pluck.end)),
-                    pluck.velocity, (pluck.pitch,)) for pluck in guitar_arpeggio(score, harmony, duration)]
+        strokes = [GuitarStroke(score.audio_time(pluck.tick), min(duration, score.audio_time(pluck.end)),
+                                pluck.velocity, ((pluck.string, pluck.pitch),))
+                   for pluck in guitar_arpeggio(score, harmony, duration)]
     else:
         strokes = list(guitar_strokes(score, harmony, duration))
     if not strokes:
@@ -260,12 +279,14 @@ def guitar_events(score: Score, harmony: Harmony, duration: float, tablature: bo
 
 
 def add_guitar(audio, first, rate, strokes, fade, gain):
-    for onset, offset, velocity, pitches in strokes:
-        stagger = min(0.009, (offset - onset) / (2 * len(pitches)))
-        for string, pitch in enumerate(pitches):
-            add_sample(audio, first, rate, pitch, round((onset + string * stagger) * rate), round(offset * rate),
-                       GUITAR_PROGRAM, velocity - min(9, string * 2), fade, tail=round(0.13 * rate),
-                       gain=gain)
+    for stroke in strokes:
+        if stroke.upstroke is not None:
+            add_recorded_strum(audio, first, rate, stroke.onset, stroke.offset, stroke.velocity,
+                               stroke.strings, stroke.upstroke, gain)
+        else:
+            _, pitch = stroke.strings[0]
+            add_sample(audio, first, rate, pitch, round(stroke.onset * rate), round(stroke.offset * rate),
+                       GUITAR_PROGRAM, stroke.velocity, fade, tail=round(0.13 * rate), gain=gain)
 
 
 def score_accompaniment(score: Score, harmony: Harmony | None, duration: float, *,
@@ -273,7 +294,7 @@ def score_accompaniment(score: Score, harmony: Harmony | None, duration: float, 
     """Render only the requested output frames, on the recording's clock."""
     tablature = guitar == "tab"
     events = guitar_events(score, harmony, duration, tablature) if guitar and harmony else []
-    longest = max((offset - onset for onset, offset, _, _ in events), default=0) + 0.14
+    longest = max((event.offset - event.onset for event in events), default=0) + 0.14
 
     @lru_cache(maxsize=4)
     def release_fade(rate):
@@ -282,11 +303,11 @@ def score_accompaniment(score: Score, harmony: Harmony | None, duration: float, 
     def render(first, count, rate):
         audio = np.zeros((count, 2), dtype=np.float32)
         fade = release_fade(rate)
-        left = bisect_left(events, first / rate - longest, key=lambda event: event[0])
-        right = bisect_left(events, (first + count + 1) / rate, lo=left, key=lambda event: event[0])
-        add_guitar(audio, first, rate, events[left:right], fade, 0.65 if tablature else 0.43)
+        left = bisect_left(events, first / rate - longest, key=lambda event: event.onset)
+        right = bisect_left(events, (first + count + 1) / rate, lo=left, key=lambda event: event.onset)
+        add_guitar(audio, first, rate, events[left:right], fade, 1.48 if tablature else 0.58)
         if melody:
-            add_melody(audio, first, rate, score, program, fade, score.audio_time, gain=0.59)
+            add_melody(audio, first, rate, score, program, fade, score.audio_time, gain=0.81 if events else 1.15)
         return audio
 
     return render
@@ -300,7 +321,7 @@ def render_arrangement(score: Score, harmony: Harmony, duration: float, *, start
     first = min(round(duration * rate), max(0, round(start_s * rate)))
     audio = np.zeros((round(duration * rate) - first, 2), dtype=np.float32)
     fade = np.linspace(1, 0, max(1, round(rate * 0.015)), dtype=np.float32)[:, None]
-    guitar_gain = (0.66 if melody else 1.12) if tablature else (0.31 if melody else 0.65)
+    guitar_gain = (0.66 if melody else 1.12) if tablature else (0.55 if melody else 0.88)
     add_guitar(audio, first, rate, strokes, fade, guitar_gain)
     if melody:
         add_melody(audio, first, rate, score, program, fade, score.audio_time, gain=DUET_MELODY_GAIN)

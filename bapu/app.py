@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 from PySide6.QtCore import QEvent, QProcess, QSettings, QSignalBlocker, Qt, QTimer
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractSlider, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMainWindow,
@@ -274,13 +274,31 @@ class Window(QMainWindow):
         self.stem_play = button("播放分轨", self.play_stems)
         self.stem_play.setToolTip("从当前播放位置同步播放勾选的音轨")
         stem_row.addWidget(self.stem_play)
-        self.vocal_play = QPushButton("人声＋谱面伴奏")
+        self.vocal_play = QPushButton("人声＋吉他六线谱")
         self.vocal_play.setToolTip("分离人声、谱面伴奏与歌词共用播放位置")
         vocal_menu = QMenu(self.vocal_play)
         self.vocal_actions = {name: vocal_menu.addAction(name, lambda _checked=False, source=name: self.play_vocal(source))
                               for name in VOCAL_SOURCES}
+        mode_group = QActionGroup(vocal_menu)
+        mode_group.setExclusive(True)
+        for action in self.vocal_actions.values():
+            action.setCheckable(True)
+            mode_group.addAction(action)
         self.vocal_play.setMenu(vocal_menu)
         stem_row.addWidget(self.vocal_play)
+        self.accompaniment_controls = QWidget()
+        accompaniment_row = QHBoxLayout(self.accompaniment_controls)
+        accompaniment_row.setContentsMargins(2, 0, 2, 0)
+        accompaniment_row.addWidget(label("伴奏音量"))
+        self.accompaniment_volume = QSpinBox()
+        self.accompaniment_volume.setRange(0, 200)
+        self.accompaniment_volume.setSingleStep(10)
+        self.accompaniment_volume.setSuffix(" %")
+        self.accompaniment_volume.setAccessibleName("谱面伴奏音量")
+        self.accompaniment_volume.setValue(self.settings.value("accompaniment_volume", 100, type=int))
+        self.accompaniment_volume.valueChanged.connect(self.change_accompaniment_volume)
+        accompaniment_row.addWidget(self.accompaniment_volume)
+        stem_row.addWidget(self.accompaniment_controls)
         stem_row.addWidget(button("全选", lambda: self.choose_stems(set(self.stem_choices))))
         self.stem_solo = button("独听当前", lambda: self.choose_stems({self.project.active_track}))
         stem_row.addWidget(self.stem_solo)
@@ -470,11 +488,7 @@ class Window(QMainWindow):
         self.tab_duet_action.setEnabled(bool(self.score and self.score.notes))
         self.show_tab.setVisible(bool(self.score and self.project.harmony))
         self.tab_export_action.setEnabled(bool(self.score and self.project.harmony))
-        self.vocal_play.setVisible("vocals" in self.project.tracks)
-        vocal_score = self.vocal_score
-        for source, (guitar, melody) in VOCAL_SOURCES.items():
-            self.vocal_actions[source].setEnabled(bool((not guitar or (vocal_score and self.project.harmony))
-                                                       and (not melody or (vocal_score and vocal_score.notes))))
+        self.refresh_vocal_modes()
         self.update_timeline()
         self.review_badge.setVisible(bool(self.score))
         if self.score:
@@ -1221,6 +1235,8 @@ class Window(QMainWindow):
             if guitar == "tab":
                 self.show_tab.setChecked(True)
             self.playback_source = source
+            self.settings.setValue("vocal_mode", source)
+            self.refresh_vocal_modes()
             self.update_timeline()
             self.seek.setValue(round(10 * position) if position < self.project.duration - 0.05 else 0)
             self.begin_stem_playback({"vocals": vocal.audio}, {"vocals"}, accompaniment=accompaniment)
@@ -1230,10 +1246,31 @@ class Window(QMainWindow):
     def begin_stem_playback(self, paths, selected, *, accompaniment=None):
         from bapu.mixer import StemMixer
 
-        self.stem_mixer = StemMixer(paths, selected, self.seek.value() / 10, accompaniment=accompaniment)
+        self.stem_mixer = StemMixer(paths, selected, self.seek.value() / 10, accompaniment=accompaniment,
+                                    accompaniment_gain=self.accompaniment_volume.value() / 100)
         self.playing = True
         self.stop_button.setEnabled(True)
         self.status.setText("正在缓冲同步音轨…")
+
+    def refresh_vocal_modes(self):
+        has_vocals = "vocals" in self.project.tracks
+        self.vocal_play.setVisible(has_vocals)
+        self.accompaniment_controls.setVisible(has_vocals)
+        score = self.vocal_score
+        for source, (guitar, melody) in VOCAL_SOURCES.items():
+            self.vocal_actions[source].setEnabled(bool((not guitar or (score and self.project.harmony))
+                                                       and (not melody or (score and score.notes))))
+        preferred = self.settings.value("vocal_mode", next(iter(VOCAL_SOURCES)), type=str)
+        if preferred not in self.vocal_actions or not self.vocal_actions[preferred].isEnabled():
+            preferred = next(source for source, action in self.vocal_actions.items() if action.isEnabled())
+        self.vocal_play.setText(preferred)
+        self.vocal_actions[preferred].setChecked(True)
+        self.accompaniment_volume.setEnabled(any(VOCAL_SOURCES[preferred]))
+
+    def change_accompaniment_volume(self, value):
+        self.settings.setValue("accompaniment_volume", value)
+        if self.stem_mixer is not None and self.playback_source in VOCAL_SOURCES:
+            self.stem_mixer.set_accompaniment_gain(value / 100)
 
     def poll_stems(self):
         mixer = self.stem_mixer

@@ -147,6 +147,13 @@ class MediaTests(unittest.TestCase):
                 self.assertAlmostEqual(mixer.audible_position, first / rate + .007)
                 mixer.stream.time = 100.1
                 self.assertAlmostEqual(mixer.audible_position, first / rate)
+                mixer.set_accompaniment_gain(1.5)
+                length = len(out)
+                mixer.render(out, length, None, None)
+                start = first + length + len(mixer.fade)
+                end = first + 2 * length
+                np.testing.assert_allclose(out[len(mixer.fade):], voice[start:end, None] + 1.5 * rendered[start:end],
+                                           atol=1e-6)
             finally:
                 mixer.stream = None
                 mixer.close()
@@ -187,8 +194,11 @@ class MediaTests(unittest.TestCase):
                       notes=[Note(69, TPQ, TPQ * 2)])
         harmony = Harmony([Change(0.0, "C"), Change(1.03, "F/A"), Change(1.45, "N")], [Change(0.0, "C")])
         strokes = list(guitar_strokes(score, harmony, 2.10))
-        self.assertEqual([stroke[0] for stroke in strokes], [0.0, 0.43, 1.03])
-        self.assertEqual(min(strokes[-1][3]), 45)
+        self.assertEqual([round(stroke.onset, 2) for stroke in strokes], [0.0, 0.43, 0.73, 1.03])
+        self.assertEqual(min(pitch for _, pitch in strokes[-1].strings), 45)
+        self.assertFalse(strokes[1].upstroke)
+        self.assertTrue(strokes[2].upstroke)
+        self.assertEqual(strokes[2].strings, tuple(reversed(strokes[1].strings[-4:])))
         solo, rate = render_arrangement(score, harmony, 2.10)
         duet, _ = render_arrangement(score, harmony, 2.10, melody=True)
         suffix, _ = render_arrangement(score, harmony, 2.10, start_s=0.71, melody=True)

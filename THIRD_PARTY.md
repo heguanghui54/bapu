@@ -14,6 +14,7 @@
 | Music Source Separation Training | MelBandRoFormer 模型定义及注意力实现 | MIT · [内附许可](licenses/MUSIC-SOURCE-SEPARATION-TRAINING-MIT.txt) · [固定版本](https://github.com/ZFTurbo/Music-Source-Separation-Training/tree/84b1eac0887756b4f1a9d7a1ff49105939749ed2/models/bs_roformer) |
 | TinySoundFont | 采样音色合成 | MIT · [内附许可](licenses/TINY-SOUNDFONT-MIT.txt) · [固定版本](https://github.com/schellingb/TinySoundFont/tree/a3621a19c6504885cd9583e6e26c35bc954fc8ec) |
 | GeneralUser GS 2.0.3 by S. Christian Collins | 内置乐器采样库 | [内附许可](licenses/GENERALUSER-GS.txt) · [固定版本](https://github.com/mrbumpy409/GeneralUser-GS/tree/97049183643d5fc5a9322a69c5b09efb667c6c3a) |
+| Meta Steel Guitar、SpeedY | 实录钢弦单弦和上下扫弦触弦声 | CC0 1.0 Universal · [来源、许可与校验值](licenses/ACOUSTIC-STRUM.txt) |
 | NumPy / Mido / soxr | 数值运算、MIDI 与重采样 | [NumPy](https://github.com/numpy/numpy) · [Mido](https://github.com/mido/mido) · [python-soxr](https://github.com/dofuuz/python-soxr) · [libsoxr](https://sourceforge.net/projects/soxr/) |
 | CPython / PyInstaller | 打包运行时 | [Python 许可证](https://docs.python.org/3/license.html) · [PyInstaller 许可证及例外](https://pyinstaller.org/en/stable/license.html) |
 

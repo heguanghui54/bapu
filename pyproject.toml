@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bapu"
-version = "0.3.12"
+version = "0.3.13"
 description = "Offline audio transcription and numbered-notation editor"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
@@ -12,6 +12,7 @@ license = "Apache-2.0"
 license-files = [
     "LICENSE",
     "NOTICE",
+    "licenses/ACOUSTIC-STRUM.txt",
     "licenses/GENERALUSER-GS.txt",
     "licenses/MUSIC-SOURCE-SEPARATION-TRAINING-MIT.txt",
     "licenses/TINY-SOUNDFONT-MIT.txt",
@@ -44,7 +45,7 @@ bapu = "bapu.app:main"
 include = ["bapu*"]
 
 [tool.setuptools.package-data]
-bapu = ["models.json", "sounds/*.sf2"]
+bapu = ["models.json", "sounds/*.sf2", "sounds/*.npz"]
 
 [[tool.setuptools.ext-modules]]
 name = "bapu._soundfont"
