@@ -92,22 +92,72 @@ def clean_stem_candidates(candidates, stem, mix):
     return result
 
 
-def continuous_at(audio: np.ndarray, seconds: float) -> bool:
-    frame = round(0.01 * MODEL_RATE)
-    center = round(seconds * MODEL_RATE)
-    first, last = center - 8 * frame, center + 8 * frame
-    if first < 0 or last > len(audio):
+def pitch_continuity(audio: np.ndarray, pitch: int, seconds: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    period = MODEL_RATE / (440 * 2 ** ((pitch - 69) / 12))
+    half_window = max(round(0.015 * MODEL_RATE), round(1.65 * period))
+    lags = range(max(2, round(0.88 * period)), round(1.12 * period) + 1)
+    energy, coherence = [], []
+    for time in seconds:
+        center = round(time * MODEL_RATE)
+        lo, hi = center - half_window, center + half_window
+        if lo < 0 or hi > len(audio):
+            energy.append(0.0)
+            coherence.append(0.0)
+            continue
+        frame = audio[lo:hi] - np.mean(audio[lo:hi])
+        rms = float(np.sqrt(np.mean(frame ** 2)))
+        periodicity = 0.0
+        if rms > 1e-5:
+            periodicity = max(
+                float(frame[lag:] @ frame[:-lag]) /
+                (float(np.linalg.norm(frame[lag:]) * np.linalg.norm(frame[:-lag])) + 1e-10)
+                for lag in lags
+            )
+        energy.append(rms)
+        coherence.append(max(0.0, periodicity))
+    return np.asarray(energy), np.asarray(coherence)
+
+
+def continuous_at(audio: np.ndarray, pitch: int, previous_end: float, next_start: float) -> bool:
+    if abs(next_start - previous_end) > 0.12:
         return False
-    windows = audio[first:last].reshape(16, frame)
-    envelope = np.sqrt(np.mean(windows ** 2, axis=1))
-    before = float(np.median(envelope[:5]))
-    after = float(np.median(envelope[-5:]))
-    boundary = envelope[5:11]
-    # A pause, a new rise or a short attack can indicate a real same-pitch repetition.
-    return (min(before, after) > 1e-4
-            and np.min(boundary) >= 0.65 * min(before, after)
-            and after <= 1.65 * before
-            and np.max(boundary) <= 1.75 * max(before, after))
+    first, last = sorted((previous_end, next_start))
+    times = np.arange(first - 0.105, last + 0.081, 0.01)
+    envelope, periodicity = pitch_continuity(audio, pitch, times)
+    before = times < first - 0.045
+    after = times > last + 0.025
+    bridge = ~(before | after)
+    preceding = float(np.percentile(envelope[before], 75))
+    following = float(np.percentile(envelope[after], 75))
+    reference = min(preceding, following)
+    # Look for pitched energy through the boundary. A consonant, a breath, or a
+    # fresh attack can occur just before a model's estimated onset.
+    if (reference < 1e-4 or np.median(periodicity[before]) < 0.70
+            or np.median(periodicity[after]) < 0.70):
+        return False
+    voiced = (periodicity >= 0.62) & (envelope >= 0.28 * reference)
+    in_bridge = voiced[bridge]
+    if np.any(~in_bridge[:-1] & ~in_bridge[1:]) or np.mean(in_bridge) < 0.8:
+        return False
+    rises = envelope[1:] / np.maximum(envelope[:-1], 1e-5)
+    return not np.any((rises > 2.5) & bridge[1:])
+
+
+def join_candidate_sustains(candidates: list[Candidate], audio: np.ndarray) -> list[Candidate]:
+    joined = []
+    for candidate in candidates:
+        if joined:
+            previous = joined[-1]
+            if previous.pitch == candidate.pitch and continuous_at(audio, candidate.pitch, previous.end_s,
+                                                                    candidate.start_s):
+                previous_duration = previous.end_s - previous.start_s
+                candidate_duration = candidate.end_s - candidate.start_s
+                confidence = (previous_duration * previous.confidence + candidate_duration * candidate.confidence)
+                joined[-1] = replace(previous, end_s=max(previous.end_s, candidate.end_s),
+                                     confidence=confidence / (previous_duration + candidate_duration))
+                continue
+        joined.append(candidate)
+    return joined
 
 
 def join_sustained_notes(notes: list[Note], audio: np.ndarray) -> list[Note]:
@@ -118,8 +168,7 @@ def join_sustained_notes(notes: list[Note], audio: np.ndarray) -> list[Note]:
             if (not previous.edited and not note.edited and previous.pitch == note.pitch
                     and previous.end == note.start and previous.source_end is not None
                     and note.source_start is not None
-                    and abs(note.source_start - previous.source_end) <= 2 * FFT_HOP / MODEL_RATE
-                    and continuous_at(audio, note.source_start)):
+                    and continuous_at(audio, note.pitch, previous.source_end, note.source_start)):
                 duration = note.end - previous.start
                 confidence = previous.confidence
                 if confidence is not None and note.confidence is not None:
@@ -155,7 +204,7 @@ def analyze(path: Path, weights: dict[str, str], report, *, rhythm_audio: Path |
     report(92, "筛选主旋律并进行节奏量化")
     score = make_grid(beats.tolist(), downbeats.tolist())
     score.engine = "Basic Pitch ICASSP 2022 + Beat This! final0"
-    score.notes = join_sustained_notes(quantize(score, select_melody(candidates)), audio)
+    score.notes = quantize(score, join_candidate_sustains(select_melody(candidates), audio))
     score.key_pc = infer_key(score.notes)
     score.validate()
     return score

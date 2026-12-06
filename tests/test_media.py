@@ -9,12 +9,12 @@ import soundfile as sf
 import sounddevice as sd
 from PySide6.QtWidgets import QApplication
 
-from bapu.analysis import MODEL_RATE, join_sustained_notes
-from bapu.audio import AudioError, RELEASE_SECONDS, decode, probe, read_segment, render_melody
+from bapu.analysis import MODEL_RATE, join_candidate_sustains, join_sustained_notes
+from bapu.audio import AudioError, RELEASE_SECONDS, decode, guitar_strokes, probe, read_segment, render_arrangement, render_melody
 from bapu.harmony import Change, Harmony
 from bapu.mixer import StemMixer
 from bapu.notation import ScoreBoard, measure_chords, symbols, write_pdf
-from bapu.score import Note, Score, TPQ, write_midi
+from bapu.score import Candidate, Note, Score, TPQ, quantize, write_midi
 
 
 class MediaTests(unittest.TestCase):
@@ -93,6 +93,20 @@ class MediaTests(unittest.TestCase):
             write_pdf(score, "和弦与旋律", 4, output, harmony=harmony)
             self.assertTrue(output.read_bytes().startswith(b"%PDF-"))
 
+    def test_guitar_and_melody_share_variable_beats_and_resume_on_the_same_clock(self):
+        score = Score(anchors=[0.0, 0.43, 1.03, 1.45, 2.10],
+                      notes=[Note(69, TPQ, TPQ * 2)])
+        harmony = Harmony([Change(0.0, "C"), Change(1.03, "F/A"), Change(1.45, "N")], [Change(0.0, "C")])
+        strokes = list(guitar_strokes(score, harmony, 2.10))
+        self.assertEqual([stroke[0] for stroke in strokes], [0.0, 0.43, 1.03])
+        self.assertEqual(min(strokes[-1][3]), 45)
+        solo, rate = render_arrangement(score, harmony, 2.10)
+        duet, _ = render_arrangement(score, harmony, 2.10, melody=True)
+        suffix, _ = render_arrangement(score, harmony, 2.10, start_s=0.71, melody=True)
+        np.testing.assert_array_equal(duet[round(0.71 * rate):], suffix)
+        self.assertGreater(float(np.max(np.abs(solo[:round(rate * 0.2)]))), 0.01)
+        self.assertTrue(np.any(duet[round(rate * 1.46):] != solo[round(rate * 1.46):]))
+
     def test_tied_score_and_pdf(self):
         score = Score(notes=[Note(72, TPQ * 3, TPQ * 2), Note(67, TPQ * 5, TPQ // 2)])
         self.assertTrue(symbols(score, 0)[-1].tie_out)
@@ -148,3 +162,18 @@ class MediaTests(unittest.TestCase):
 
         audio[round(0.97 * MODEL_RATE):round(1.015 * MODEL_RATE)] = 0
         self.assertEqual(join_sustained_notes([first, second], audio), [first, second])
+
+    def test_transcription_checks_source_continuity_before_rhythm_quantization(self):
+        time = np.arange(3 * MODEL_RATE) / MODEL_RATE
+        audio = (0.24 * np.sin(2 * np.pi * 440 * time)).astype(np.float32)
+        left = Candidate(69, 0.51, 0.98, 0.9)
+        right = Candidate(69, 1.07, 1.84, 0.8)
+        candidates = [left, right]
+        merged = join_candidate_sustains(candidates, audio)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual((merged[0].start_s, merged[0].end_s), (left.start_s, right.end_s))
+        self.assertEqual(len(quantize(Score(), merged)), 1)
+        # A consonant can be loud enough to fill the gap in the volume envelope.
+        first, last = round(0.985 * MODEL_RATE), round(1.055 * MODEL_RATE)
+        audio[first:last] = np.random.default_rng(3).normal(0, 0.17, size=last - first)
+        self.assertEqual(join_candidate_sustains(candidates, audio), candidates)

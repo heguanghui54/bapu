@@ -2,12 +2,15 @@
 
 from functools import lru_cache
 from importlib.resources import files
+from math import ceil
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 
-from bapu.score import Score, TPQ
+from bapu.guitar import TUNING, guitar_voicing
+from bapu.harmony import Harmony
+from bapu.score import GRID, Note, Score, TPQ
 
 INSTRUMENTS = {
     0: "三角钢琴",
@@ -20,6 +23,7 @@ INSTRUMENTS = {
     73: "长笛",
 }
 RELEASE_SECONDS = 0.36
+GUITAR_PROGRAM = 25
 
 
 class AudioError(ValueError):
@@ -83,10 +87,30 @@ def sound_bank():
     return open_bank(files("bapu").joinpath("sounds", "GeneralUser-GS.sf2").read_bytes())
 
 
-def render_melody(score: Score, bar: int | None = None, rate: int = 44100, *,
-                  start_s: float = 0, program: int = 0) -> tuple[np.ndarray, int]:
+def add_sample(audio, first, rate, pitch, onset, offset, program, velocity, fade, *, tail, gain=1.0):
     from bapu._soundfont import render_note
 
+    held = max(1, offset - onset)
+    left, right = max(first, onset), min(first + len(audio), onset + held + tail)
+    if left >= right:
+        return
+    note_audio = np.empty((held + tail, 2), dtype=np.float32)
+    render_note(sound_bank(), rate, program, pitch, velocity / 127, held, note_audio)
+    note_audio[-len(fade):] *= fade
+    excerpt = note_audio[left - onset:right - onset]
+    if gain != 1:
+        excerpt *= gain
+    audio[left - first:right - first] += excerpt
+
+
+def note_velocity(score: Score, note: Note) -> int:
+    beat, subdivision = divmod(note.start % score.bar_ticks, score.beat_ticks)
+    velocity = 86 if beat == 0 and subdivision == 0 else 78 if subdivision == 0 else 70
+    return velocity + (5 if note.length >= score.beat_ticks else 0)
+
+
+def render_melody(score: Score, bar: int | None = None, rate: int = 44100, *,
+                  start_s: float = 0, program: int = 0) -> tuple[np.ndarray, int]:
     if program not in INSTRUMENTS:
         raise AudioError("无法识别这个试听音色")
 
@@ -103,17 +127,56 @@ def render_melody(score: Score, bar: int | None = None, rate: int = 44100, *,
     fade_frames = max(1, min(tail, round(rate * 0.015)))
     fade = np.linspace(1, 0, fade_frames, dtype=np.float32)[:, None]
     for note in score.notes:
-        onset = round(note.start * tick_samples)
-        held = max(1, round(note.end * tick_samples) - onset)
-        left, right = max(first, onset), min(last, onset + held + tail)
-        if left >= right:
+        add_sample(audio, first, rate, note.pitch, round(note.start * tick_samples), round(note.end * tick_samples),
+                   program, note_velocity(score, note), fade, tail=tail)
+    np.clip(audio, -0.98, 0.98, out=audio)
+    return audio, rate
+
+
+def guitar_strokes(score: Score, harmony: Harmony, duration: float):
+    """Yield one strum per beat, plus chord changes that fall between beats."""
+    unit = min(GRID, score.beat_ticks)
+    changes = {max(0, round(score.tick_at(change.time_s) / unit) * unit): change.value
+               for change in harmony.chords}
+    end_tick = max(0, ceil(score.tick_at(duration)))
+    ticks = sorted(set(range(0, end_tick, score.beat_ticks)) | {tick for tick in changes if tick < end_tick})
+    frets = None
+    for tick, next_tick in zip(ticks, [*ticks[1:], end_tick]):
+        if tick in changes:
+            frets = guitar_voicing(changes[tick])
+        if not frets:
             continue
-        note_audio = np.empty((held + tail, 2), dtype=np.float32)
-        beat, subdivision = divmod(note.start % score.bar_ticks, score.beat_ticks)
-        velocity = 86 if beat == 0 and subdivision == 0 else 78 if subdivision == 0 else 70
-        velocity += 5 if note.length >= score.beat_ticks else 0
-        render_note(sound_bank(), rate, program, note.pitch, velocity / 127, held, note_audio)
-        note_audio[-fade_frames:] *= fade
-        audio[left - first:right - first] += note_audio[left - onset:right - onset]
+        onset = score.audio_time(tick)
+        interval = score.audio_time(next_tick) - onset
+        if onset < 0 or onset >= duration or interval <= 0:
+            continue
+        held = min(interval, (score.audio_time(tick + score.beat_ticks) - onset) * 0.78)
+        velocity = 81 if tick % score.bar_ticks == 0 else 68 if tick % score.beat_ticks == 0 else 64
+        pitches = tuple(pitch + fret for pitch, fret in zip(TUNING, frets) if fret >= 0)
+        yield onset, min(duration, onset + held), velocity, pitches
+
+
+def render_arrangement(score: Score, harmony: Harmony, duration: float, *, start_s: float = 0,
+                       program: int = 0, melody: bool = False, rate: int = 44100) -> tuple[np.ndarray, int]:
+    """Play the guitar and optional lead against the same source beat positions."""
+    strokes = list(guitar_strokes(score, harmony, duration))
+    if not strokes:
+        raise AudioError("这个工程没有可播放的吉他和弦")
+    first = min(round(duration * rate), max(0, round(start_s * rate)))
+    audio = np.zeros((round(duration * rate) - first, 2), dtype=np.float32)
+    fade = np.linspace(1, 0, max(1, round(rate * 0.015)), dtype=np.float32)[:, None]
+    for onset, offset, velocity, pitches in strokes:
+        stagger = min(0.009, (offset - onset) / (2 * len(pitches)))
+        for string, pitch in enumerate(pitches):
+            add_sample(audio, first, rate, pitch, round((onset + string * stagger) * rate), round(offset * rate),
+                       GUITAR_PROGRAM, velocity - min(9, string * 2), fade, tail=round(0.13 * rate),
+                       gain=0.42 if melody else 0.65)
+    if melody:
+        for note in score.notes:
+            add_sample(audio, first, rate, note.pitch, round(score.audio_time(note.start) * rate),
+                       round(score.audio_time(note.end) * rate), program, note_velocity(score, note), fade,
+                       tail=round(RELEASE_SECONDS * rate), gain=0.86)
+    if len(audio) >= len(fade):
+        audio[-len(fade):] *= fade
     np.clip(audio, -0.98, 0.98, out=audio)
     return audio, rate

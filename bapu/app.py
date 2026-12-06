@@ -26,7 +26,7 @@ from bapu.harmony import key_name, read_tsv
 from bapu.models import ANALYSIS_MODELS, HARMONY_MODELS, SEPARATION_MODELS, cache_dir, selected_models
 from bapu.notation import KEY_NAMES, PITCH_NAMES, ScoreBoard, write_pdf
 from bapu.project import MIX, TRACK_LABELS, Project, Track, atomic_write, load, save, score_from_dict
-from bapu.score import GRID, Note, Score, write_midi
+from bapu.score import GRID, TPQ, Note, Score, write_midi
 from bapu.separation import MODES
 
 STYLE = """
@@ -54,6 +54,9 @@ QProgressBar::chunk { background: #4464b0; border-radius: 4px; }
 QSpinBox, QDoubleSpinBox, QComboBox { min-height: 27px; }
 """
 STEM_PLAYBACK = "分轨混听"
+GUITAR_PLAYBACK = "吉他伴奏"
+DUET_PLAYBACK = "主旋律＋吉他"
+ARRANGEMENT_SOURCES = (GUITAR_PLAYBACK, DUET_PLAYBACK)
 
 
 def label(message: str, style="", wrap=False):
@@ -198,6 +201,12 @@ class Window(QMainWindow):
         play_row.addWidget(self.full_play)
         self.full_melody = button("播放全曲简谱", self.play_melody)
         play_row.addWidget(self.full_melody)
+        self.guitar_play = QPushButton("吉他试听")
+        guitar_menu = QMenu(self.guitar_play)
+        guitar_menu.addAction("单独播放吉他伴奏", self.play_guitar)
+        self.duet_action = guitar_menu.addAction("播放主旋律＋吉他", lambda: self.play_guitar(melody=True))
+        self.guitar_play.setMenu(guitar_menu)
+        play_row.addWidget(self.guitar_play)
         self.instrument = QComboBox()
         self.instrument.setAccessibleName("简谱演奏乐器")
         self.instrument.setToolTip("选择简谱演奏音色")
@@ -394,6 +403,8 @@ class Window(QMainWindow):
         self.full_play.setText("播放全曲原音" if original else "播放全曲音轨")
         self.bar_original.setText("试听本节原音" if original else "试听本节音轨")
         self.full_melody.setEnabled(bool(self.score and self.score.notes))
+        self.guitar_play.setVisible(bool(self.score and self.project.harmony))
+        self.duet_action.setEnabled(bool(self.score and self.score.notes))
         self.update_timeline()
         self.review_badge.setVisible(bool(self.score))
         if self.score:
@@ -937,15 +948,20 @@ class Window(QMainWindow):
             self.play_stems(seeking=True)
         elif self.playback_source == "简谱":
             self.play_melody()
+        elif self.playback_source in ARRANGEMENT_SOURCES:
+            self.play_guitar(melody=self.playback_source == DUET_PLAYBACK)
         else:
             self.play_recording()
 
-    def full_start(self, source: str) -> float:
+    def full_start(self, source: str, *, keep_position=False) -> float:
+        position = self.seek.value() / 10
+        if keep_position and self.playback_source == "简谱" and self.score:
+            position = self.score.audio_time(round(position * self.score.bpm * TPQ / 60))
         self.stop_audio()
         if self.playback_source != source:
             self.playback_source = source
-            self.seek.setValue(0)
             self.update_timeline()
+            self.seek.setValue(round(position * 10) if keep_position else 0)
         if self.seek.value() >= self.seek.maximum():
             self.seek.setValue(0)
         return self.seek.value() / 10
@@ -1058,10 +1074,27 @@ class Window(QMainWindow):
         except (OSError, ValueError, RuntimeError) as exc:
             self.show_error("试听失败", exc)
 
+    def play_guitar(self, checked=False, *, melody=False):
+        if not self.score or not self.project.harmony or (melody and not self.score.notes):
+            return
+        from bapu.audio import render_arrangement
+
+        try:
+            source = DUET_PLAYBACK if melody else GUITAR_PLAYBACK
+            start = self.full_start(source, keep_position=True)
+            samples = render_arrangement(self.score, self.project.harmony, self.project.duration,
+                                         start_s=start, program=self.instrument.currentData(), melody=melody)
+            self.play(samples, f"正在播放{source} · 钢弦吉他", start=start)
+            self.follow_at(start)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.show_error("试听失败", exc)
+
     def change_instrument(self, _index):
         self.settings.setValue("instrument", self.instrument.currentData())
         if self.full_playback is not None and self.playback_source == "简谱":
             self.play_melody()
+        elif self.full_playback is not None and self.playback_source == DUET_PLAYBACK:
+            self.play_guitar(melody=True)
 
     def play(self, pcm, message, *, start=None):
         import sounddevice as sd
