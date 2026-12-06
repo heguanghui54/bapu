@@ -1,0 +1,28 @@
+[
+  {
+    "id": "pitch",
+    "name": "Basic Pitch（ICASSP 2022）",
+    "purpose": "提取音高、音符起点及候选旋律",
+    "file": "nmp.onnx",
+    "aliases": [],
+    "size": 230444,
+    "sha256": "2c3c1d144bfa61ad236e92e169c13535c880469a12a047d4e73451f2c059a0ec",
+    "url": "https://raw.githubusercontent.com/spotify/basic-pitch/v0.4.0/basic_pitch/saved_models/icassp_2022/nmp.onnx",
+    "source": "https://github.com/spotify/basic-pitch/tree/v0.4.0",
+    "license": "Apache-2.0",
+    "license_url": "https://github.com/spotify/basic-pitch/blob/v0.4.0/LICENSE"
+  },
+  {
+    "id": "beat",
+    "name": "Beat This!（final0）",
+    "purpose": "识别拍点和小节首拍",
+    "file": "final0.ckpt",
+    "aliases": ["beat_this-final0.ckpt"],
+    "size": 81058141,
+    "sha256": "8c328b45f59d8dd3dff219253ff6a8d6482be57d0133a29140e2febbf8eb8331",
+    "url": "https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final0.ckpt",
+    "source": "https://github.com/CPJKU/beat_this/tree/v1.1.0#models",
+    "license": "MIT",
+    "license_url": "https://github.com/CPJKU/beat_this/blob/v1.1.0/LICENSE"
+  }
+]

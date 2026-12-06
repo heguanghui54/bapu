@@ -1,0 +1,864 @@
+"""Desktop workflow for importing, listening, correcting, and exporting MP3 scores."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+
+from PySide6.QtCore import QEvent, QProcess, QSettings, Qt, QTimer
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+    QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
+    QMenu, QMessageBox, QProgressBar, QPushButton, QSlider, QSpinBox, QSplitter,
+    QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+)
+
+from bapu import __version__
+from bapu.models import MODELS, cache_dir
+from bapu.notation import KEY_NAMES, PITCH_NAMES, ScoreBoard, write_pdf
+from bapu.project import Project, atomic_write, load, save, score_from_dict
+from bapu.score import GRID, Note, Score, write_midi
+
+STYLE = """
+QMainWindow, QWidget#workspace { background: #f5f7fa; color: #1e293b; }
+QWidget { color: #1e293b; font-size: 13px; }
+QFrame#top, QFrame#inspector, QFrame#empty { background: white; border: 1px solid #dce3ed; border-radius: 12px; }
+QLabel#brand { color: #253e85; font-size: 24px; font-weight: 700; }
+QLabel#title { color: #1e293b; font-size: 23px; font-weight: 700; }
+QLabel#section { color: #1e293b; font-size: 16px; font-weight: 650; }
+QLabel#quiet { color: #526177; }
+QLabel#draft { color: #744724; background: #fbebda; border-radius: 5px; padding: 4px 8px; }
+QPushButton { min-height: 30px; padding: 3px 11px; background: #ffffff; border: 1px solid #cbd5e1;
+              border-radius: 6px; }
+QPushButton:hover { background: #edf2ff; border-color: #8194ca; }
+QPushButton:focus { border: 2px solid #5770bb; }
+QPushButton:disabled { color: #778396; border-color: #dce3ed; background: #f2f4f7; }
+QPushButton#primary { color: white; background: #304d9b; border-color: #304d9b; font-weight: 650; }
+QPushButton#primary:hover { background: #253e85; }
+QPushButton#primary:disabled { color: #ffffff; background: #8895b1; border-color: #8895b1; }
+QTableWidget { background: white; border: 1px solid #dce3ed; border-radius: 6px; }
+QHeaderView::section { background: #f5f7fa; color: #526177; padding: 5px; border: none; }
+QAbstractScrollArea { border: none; }
+QProgressBar { background: #e5ebf5; border: none; border-radius: 4px; min-height: 7px; max-height: 7px; }
+QProgressBar::chunk { background: #4464b0; border-radius: 4px; }
+QSpinBox, QDoubleSpinBox, QComboBox { min-height: 27px; }
+"""
+
+
+def label(message: str, style="", wrap=False):
+    widget = QLabel(message)
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    widget.setObjectName(style)
+    widget.setWordWrap(wrap)
+    return widget
+
+
+def button(message: str, action, primary=False):
+    widget = QPushButton(message)
+    if primary:
+        widget.setObjectName("primary")
+    widget.clicked.connect(action)
+    return widget
+
+
+def clock(seconds: float) -> str:
+    duration = max(0, round(seconds))
+    return f"{duration // 60:02d}:{duration % 60:02d}"
+
+
+def decimal_spin(low, high, value, step=0.05, digits=2):
+    widget = QDoubleSpinBox()
+    widget.setDecimals(digits)
+    widget.setRange(low, high)
+    widget.setSingleStep(step)
+    widget.setValue(value)
+    return widget
+
+
+class Window(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("扒谱 Bapu")
+        self.setAcceptDrops(True)
+        self.setMinimumSize(940, 660)
+        self.resize(1190, 770)
+        self.settings = QSettings("Bapu", "Bapu")
+        self.model_paths = self.settings.value("model_paths", [], type=list)
+        self.models = {}
+        self.model_action = None
+        self.project: Project | None = None
+        self.dirty = False
+        self.bar = 0
+        self.process: QProcess | None = None
+        self.temporary: TemporaryDirectory | None = None
+        self.job_kind = ""
+        self.job_done = None
+        self.cancelled = False
+        self.playing = False
+        self.timer = QTimer(self)
+        self.timer.setInterval(120)
+        self.timer.timeout.connect(self.poll)
+        self.timer.start()
+        self.setup_ui()
+        self.refresh()
+        QTimer.singleShot(0, self.scan_models)
+
+    @property
+    def score(self) -> Score | None:
+        return self.project.score if self.project else None
+
+    def setup_ui(self):
+        workspace = QWidget(objectName="workspace")
+        outer = QVBoxLayout(workspace)
+        outer.setContentsMargins(18, 15, 18, 12)
+        outer.setSpacing(12)
+        self.setCentralWidget(workspace)
+
+        top = QFrame(objectName="top")
+        header = QHBoxLayout(top)
+        header.setContentsMargins(15, 9, 11, 9)
+        header.setSpacing(8)
+        header.addWidget(label("扒谱", "brand"))
+        header.addStretch()
+        self.import_button = button("导入 MP3", self.choose_audio)
+        self.open_button = button("打开项目", self.choose_project)
+        self.save_button = button("保存项目", self.save_project)
+        self.export_button = QPushButton("导出")
+        export_menu = QMenu(self.export_button)
+        export_menu.addAction("导出 MIDI…", lambda: self.export("mid"))
+        export_menu.addAction("导出简谱 PDF…", lambda: self.export("pdf"))
+        self.export_button.setMenu(export_menu)
+        for widget in (self.import_button, self.open_button, self.save_button, self.export_button):
+            header.addWidget(widget)
+        header.addWidget(button("模型", self.model_dialog))
+        outer.addWidget(top)
+
+        self.content = QStackedWidget()
+        outer.addWidget(self.content, 1)
+        empty = QFrame(objectName="empty")
+        empty_layout = QVBoxLayout(empty)
+        empty_layout.setContentsMargins(36, 24, 36, 24)
+        empty_layout.addStretch()
+        empty_layout.addWidget(label("导入一首歌", "title"), alignment=Qt.AlignmentFlag.AlignHCenter)
+        empty_layout.addWidget(label("拖入 MP3，或选择一个文件开始扒谱。", "quiet"),
+                               alignment=Qt.AlignmentFlag.AlignHCenter)
+        empty_layout.addSpacing(12)
+        empty_layout.addWidget(button("选择 MP3", self.choose_audio, True), alignment=Qt.AlignmentFlag.AlignHCenter)
+        empty_layout.addStretch()
+        self.content.addWidget(empty)
+
+        editor = QWidget()
+        editor_layout = QVBoxLayout(editor)
+        editor_layout.setContentsMargins(0, 3, 0, 0)
+        editor_layout.setSpacing(10)
+        title_row = QHBoxLayout()
+        self.file_title = label("", "title")
+        title_row.addWidget(self.file_title, 1)
+        self.review_badge = label("待校对", "draft")
+        title_row.addWidget(self.review_badge)
+        self.analyze_button = button("分析旋律与节拍", self.start_analysis, True)
+        title_row.addWidget(self.analyze_button)
+        editor_layout.addLayout(title_row)
+
+        play_row = QHBoxLayout()
+        self.full_play = button("播放原音", self.play_recording)
+        play_row.addWidget(self.full_play)
+        self.seek = QSlider(Qt.Orientation.Horizontal)
+        self.seek.setAccessibleName("原音播放起点")
+        self.seek.valueChanged.connect(self.seek_changed)
+        play_row.addWidget(self.seek, 1)
+        self.time = label("00:00 / 00:00", "quiet")
+        play_row.addWidget(self.time)
+        self.stop_button = button("停止", self.stop_audio)
+        play_row.addWidget(self.stop_button)
+        editor_layout.addLayout(play_row)
+
+        self.empty_score = QFrame(objectName="empty")
+        no_score = QVBoxLayout(self.empty_score)
+        no_score.addStretch()
+        no_score.addWidget(label("生成主旋律草稿", "section"), alignment=Qt.AlignmentFlag.AlignHCenter)
+        no_score.addWidget(label("分析完成后，按小节对照原音并编辑简谱。", "quiet"),
+                           alignment=Qt.AlignmentFlag.AlignHCenter)
+        no_score.addWidget(button("手动建谱", self.make_blank), alignment=Qt.AlignmentFlag.AlignHCenter)
+        no_score.addStretch()
+        self.score_area = QStackedWidget()
+        self.score_area.addWidget(self.empty_score)
+        editor_layout.addWidget(self.score_area, 1)
+
+        splitter = QSplitter()
+        splitter.setChildrenCollapsible(False)
+        left = QWidget()
+        score_layout = QVBoxLayout(left)
+        score_layout.setContentsMargins(0, 1, 5, 0)
+        self.score_header = label("", "section")
+        score_layout.addWidget(self.score_header)
+        self.timing = label("", "quiet")
+        score_layout.addWidget(self.timing)
+        self.board = ScoreBoard(self.select_bar)
+        score_layout.addWidget(self.board, 1)
+        navigation = QHBoxLayout()
+        self.prev = button("上一小节", lambda: self.select_bar(self.bar - 1))
+        self.next = button("下一小节", lambda: self.select_bar(self.bar + 1))
+        self.bar_number = QSpinBox()
+        self.bar_number.setAccessibleName("当前小节")
+        self.bar_number.valueChanged.connect(lambda index: self.select_bar(index - 1))
+        navigation.addWidget(self.prev)
+        navigation.addWidget(self.bar_number)
+        self.bar_total = label("", "quiet")
+        navigation.addWidget(self.bar_total)
+        navigation.addWidget(self.next)
+        navigation.addStretch()
+        self.settings_button = button("速度和小节设置", self.edit_grid)
+        navigation.addWidget(self.settings_button)
+        score_layout.addLayout(navigation)
+        splitter.addWidget(left)
+
+        inspector = QFrame(objectName="inspector")
+        inspector.setMinimumWidth(330)
+        right = QVBoxLayout(inspector)
+        right.setContentsMargins(12, 12, 12, 12)
+        self.bar_title = label("", "section")
+        right.addWidget(self.bar_title)
+        self.bar_times = label("", "quiet")
+        right.addWidget(self.bar_times)
+        auditions = QHBoxLayout()
+        self.bar_original = button("试听原音", lambda: self.play_recording(bar_only=True))
+        self.bar_melody = button("试听简谱", self.play_melody)
+        auditions.addWidget(self.bar_original)
+        auditions.addWidget(self.bar_melody)
+        right.addLayout(auditions)
+        self.notes = QTableWidget(0, 4)
+        self.notes.setHorizontalHeaderLabels(["音高", "起拍", "时值", "来源"])
+        self.notes.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.notes.verticalHeader().hide()
+        self.notes.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.notes.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.notes.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.notes.doubleClicked.connect(lambda _: self.edit_note())
+        self.notes.itemSelectionChanged.connect(self.update_note_actions)
+        right.addWidget(self.notes, 1)
+        edit_row = QHBoxLayout()
+        self.add_note = button("添加", lambda: self.edit_note(add=True))
+        self.change_note = button("编辑", self.edit_note)
+        self.remove_note = button("删除", self.delete_note)
+        for widget in (self.add_note, self.change_note, self.remove_note):
+            edit_row.addWidget(widget)
+        right.addLayout(edit_row)
+        self.verified = QCheckBox("我已完成这首曲目的校对")
+        self.verified.toggled.connect(self.set_verified)
+        right.addWidget(self.verified)
+        splitter.addWidget(inspector)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([760, 340])
+        self.score_area.addWidget(splitter)
+        self.content.addWidget(editor)
+
+        status = QHBoxLayout()
+        self.status = label("", "quiet", True)
+        status.addWidget(self.status, 1)
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
+        self.progress.setMaximumWidth(130)
+        status.addWidget(self.progress)
+        self.cancel = button("取消", self.cancel_job)
+        status.addWidget(self.cancel)
+        self.model_status = label("", "quiet")
+        status.addWidget(self.model_status)
+        outer.addLayout(status)
+
+        file_menu = self.menuBar().addMenu("文件")
+        for title, callback, shortcut in (
+            ("导入 MP3…", self.choose_audio, QKeySequence.StandardKey.New),
+            ("打开项目…", self.choose_project, QKeySequence.StandardKey.Open),
+            ("保存项目", self.save_project, QKeySequence.StandardKey.Save),
+            ("另存项目…", lambda: self.save_project(save_as=True), QKeySequence.StandardKey.SaveAs),
+        ):
+            action = QAction(title, self)
+            action.triggered.connect(callback)
+            action.setShortcut(shortcut)
+            file_menu.addAction(action)
+
+    def busy(self) -> bool:
+        return self.process is not None
+
+    def refresh(self):
+        self.content.setCurrentIndex(int(self.project is not None))
+        self.score_area.setCurrentIndex(int(self.score is not None))
+        self.import_button.setEnabled(not self.busy())
+        self.open_button.setEnabled(not self.busy())
+        self.save_button.setEnabled(bool(self.project))
+        self.export_button.setEnabled(bool(self.score and self.score.notes))
+        self.analyze_button.setEnabled(bool(self.project) and not self.busy())
+        editing = self.job_kind != "analyze" or not self.busy()
+        self.notes.setEnabled(editing)
+        self.verified.setEnabled(editing)
+        self.settings_button.setEnabled(editing)
+        self.add_note.setEnabled(editing)
+        self.update_note_actions()
+        self.cancel.setVisible(self.busy())
+        self.progress.setVisible(self.busy())
+        self.stop_button.setEnabled(self.playing)
+        self.model_status.setText(f"模型 {len(self.models)} / {len(MODELS)}")
+        title = self.project.title if self.project else ""
+        self.setWindowTitle(("• " if self.dirty else "") + (title + "  ·  " if title else "") + "扒谱 Bapu")
+        if not self.project:
+            return
+        self.file_title.setText(title)
+        self.file_title.setToolTip(title)
+        self.seek.setRange(0, round(self.project.duration * 10))
+        self.seek_changed(self.seek.value())
+        self.review_badge.setVisible(bool(self.score))
+        if self.score:
+            score = self.score
+            self.review_badge.setText("已校对" if score.verified else "待校对")
+            self.score_header.setText(f"简谱    1 = {KEY_NAMES[score.key_pc]}    {score.numerator}/{score.denominator}    ♩ = {score.bpm:g}")
+            self.timing.setText(score.timing_label)
+            self.render_bar()
+
+    def render_bar(self):
+        score = self.score
+        bars = score.bar_count(self.project.duration)
+        self.bar = min(max(0, self.bar), bars - 1)
+        self.bar_number.blockSignals(True)
+        self.bar_number.setRange(1, bars)
+        self.bar_number.setValue(self.bar + 1)
+        self.bar_number.blockSignals(False)
+        self.bar_total.setText(f"/ {bars}")
+        self.prev.setEnabled(self.bar > 0)
+        self.next.setEnabled(self.bar < bars - 1)
+        self.board.set_score(score, bars, self.bar)
+        self.bar_title.setText(f"第 {self.bar + 1} 小节")
+        first = score.audio_time(self.bar * score.bar_ticks)
+        last = score.audio_time((self.bar + 1) * score.bar_ticks)
+        self.bar_times.setText(f"原音 {max(0, first):.2f}–{min(max(0, last), self.project.duration):.2f} 秒"
+                               if last > 0 and first < self.project.duration else "此小节在原音范围之外")
+        self.bar_original.setEnabled(last > 0 and first < self.project.duration)
+        self.visible_notes = score.notes_in_bar(self.bar)
+        self.bar_melody.setEnabled(bool(self.visible_notes))
+        selected = self.notes.currentRow()
+        self.notes.setRowCount(len(self.visible_notes))
+        for index, note in enumerate(self.visible_notes):
+            position = (note.start - self.bar * score.bar_ticks) / score.beat_ticks + 1
+            pitch = f"{PITCH_NAMES[note.pitch % 12]}{note.pitch // 12 - 1}"
+            source = "已编辑" if note.edited else "自动"
+            for column, text in enumerate((pitch, f"{position:g}" if position >= 1 else "延续",
+                                            f"{note.length / score.beat_ticks:g}", source)):
+                item = QTableWidgetItem(text)
+                if note.source_start is not None:
+                    item.setToolTip(f"原音 {note.source_start:.2f}–{note.source_end:.2f} 秒")
+                self.notes.setItem(index, column, item)
+        if 0 <= selected < len(self.visible_notes):
+            self.notes.selectRow(selected)
+        self.verified.blockSignals(True)
+        self.verified.setChecked(score.verified)
+        self.verified.blockSignals(False)
+        self.update_note_actions()
+
+    def update_note_actions(self):
+        active = self.notes.isEnabled() and bool(self.notes.selectedItems())
+        self.change_note.setEnabled(active)
+        self.remove_note.setEnabled(active)
+
+    def select_bar(self, index):
+        if self.score:
+            self.bar = index
+            self.notes.clearSelection()
+            self.render_bar()
+            self.board.reveal(self.bar)
+
+    def launch(self, kind, callback, **payload):
+        if self.busy():
+            return
+        process = QProcess(self)
+        cache = cache_dir()
+        try:
+            if kind == "download":
+                cache.mkdir(parents=True, exist_ok=True)
+            self.temporary = TemporaryDirectory(prefix=".bapu-job-", dir=cache if kind == "download" else None)
+            request = Path(self.temporary.name) / "request.json"
+            request.write_text(json.dumps({"kind": kind, **payload}, ensure_ascii=False), encoding="utf-8")
+        except OSError as exc:
+            process.deleteLater()
+            self.show_error("无法启动任务", exc)
+            return
+        self.process, self.job_kind, self.job_done, self.cancelled = process, kind, callback, False
+        self.progress.setValue(0)
+        self.status.setText("正在启动…")
+        process.finished.connect(self.finish_job)
+        process.errorOccurred.connect(self.process_error)
+        running_module = [] if getattr(sys, "frozen", False) else ["-m", "bapu"]
+        process.start(sys.executable, [*running_module, "--bapu-job", str(request)])
+        self.refresh()
+
+    def scan_models(self, after=None):
+        if self.busy():
+            return
+
+        def ready(result):
+            self.models = result
+            self.status.setText("已找到并校验本机模型" if len(result) == len(MODELS) else "模型可从本机共用或按需下载。")
+            self.refresh()
+            if after:
+                after()
+
+        self.launch("models", ready, cache=str(cache_dir()), paths=self.model_paths)
+
+    def process_error(self, code):
+        if code == QProcess.ProcessError.FailedToStart:
+            self.finish_job(1)
+
+    def poll(self):
+        if self.process and self.temporary:
+            data = self.job_status()
+            if "message" in data:
+                self.progress.setValue(data.get("progress", 0))
+                self.status.setText(data["message"])
+        if self.playing:
+            import sounddevice as sd
+
+            stream = sd.get_stream()
+            if stream is None or not stream.active:
+                self.playing = False
+                self.stop_button.setEnabled(False)
+                self.status.setText("试听结束")
+
+    def job_status(self):
+        try:
+            return json.loads((Path(self.temporary.name) / "status.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    def finish_job(self, exit_code, *_):
+        if not self.process:
+            return
+        data = self.job_status()
+        process, callback = self.process, self.job_done
+        diagnostic = bytes(process.readAllStandardError()).decode(errors="replace").strip()
+        self.process = self.job_done = None
+        self.temporary.cleanup()
+        self.temporary = None
+        process.deleteLater()
+        if self.cancelled:
+            self.status.setText("已取消任务")
+        elif exit_code == 0 and "result" in data:
+            callback(data["result"])
+        else:
+            detail = data.get("error", diagnostic[-650:] or "后台进程意外退出")
+            self.show_error("任务失败", detail)
+        self.refresh()
+
+    def cancel_job(self):
+        if self.process:
+            self.cancelled = True
+            self.process.kill()
+
+    def show_error(self, title, exception):
+        self.status.setText(f"{title} · {exception}")
+        box = QMessageBox(QMessageBox.Icon.Warning, title, str(exception), parent=self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.exec()
+
+    def model_dialog(self, after=None):
+        if self.busy():
+            self.status.setText("任务执行中，结束后可管理模型。")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("本机模型")
+        dialog.setMinimumWidth(570)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(label("本机模型", "section"))
+        layout.addWidget(label("软件会自动查找本机权重。也可指定文件或目录，共用原位置的模型。", "quiet", True))
+        for model in MODELS:
+            path = self.models.get(model.id)
+            status = "可用" if path else "缺失"
+            mb = model.size / 1_000_000
+            layout.addWidget(label(f"{model.name} · {status} · {mb:.1f} MB"))
+            layout.addWidget(label(f"{model.purpose} · {model.license}", "quiet"))
+            if path:
+                layout.addWidget(label(path, "quiet", True))
+            else:
+                link = QLabel(f'<a href="{model.source}">上游来源</a>')
+                link.setOpenExternalLinks(True)
+                layout.addWidget(link)
+        layout.addWidget(label("下载仅获取缺失权重。安装后可离线分析 MP3。", "quiet", True))
+        actions = QHBoxLayout()
+        pending = []
+
+        def choose(directory):
+            path = (QFileDialog.getExistingDirectory(dialog, "选择现有模型目录") if directory else
+                    QFileDialog.getOpenFileName(dialog, "选择已有模型", "", "模型权重 (*.onnx *.ckpt);;所有文件 (*)")[0])
+            if path:
+                pending.append(path)
+                dialog.accept()
+
+        def download():
+            pending.append(None)
+            dialog.accept()
+
+        actions.addWidget(button("选择文件", lambda: choose(False)))
+        actions.addWidget(button("选择目录", lambda: choose(True)))
+        if self.model_paths:
+            actions.addWidget(button("清除手动位置", lambda: (pending.append(False), dialog.accept())))
+        actions.addStretch()
+        actions.addWidget(button("下载缺失模型", download, True))
+        actions.addWidget(button("关闭", dialog.reject))
+        layout.addLayout(actions)
+        dialog.exec()
+        if not pending:
+            return
+        selected = pending[0]
+        if selected is None:
+            def downloaded(result):
+                self.models = result
+                self.status.setText("本机模型已就绪")
+                if after:
+                    after()
+            self.launch("download", downloaded, cache=str(cache_dir()), paths=self.model_paths)
+        else:
+            self.model_paths = list(dict.fromkeys([selected, *self.model_paths])) if selected else []
+            self.settings.setValue("model_paths", self.model_paths)
+
+            def scanned():
+                if after and len(self.models) == len(MODELS):
+                    after()
+                else:
+                    self.model_dialog(after)
+
+            self.scan_models(scanned)
+
+    def confirm_leave(self):
+        if not self.dirty:
+            return True
+        clicked = QMessageBox.question(self, "保存项目", "当前项目有修改。是否先保存？",
+                                       QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
+                                       | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Save)
+        if clicked == QMessageBox.StandardButton.Save:
+            return self.save_project()
+        return clicked == QMessageBox.StandardButton.Discard
+
+    def choose_audio(self):
+        if not self.busy():
+            path, _ = QFileDialog.getOpenFileName(self, "导入 MP3", "", "MP3 音频 (*.mp3)")
+            if path:
+                self.import_audio(Path(path))
+
+    def import_audio(self, path: Path):
+        if self.busy() or not self.confirm_leave():
+            return
+
+        def imported(duration):
+            self.set_project(Project(path.stem, path.resolve(), duration), True)
+            self.status.setText("MP3 已导入")
+
+        self.launch("probe", imported, audio=str(path))
+
+    def choose_project(self):
+        if not self.busy():
+            path, _ = QFileDialog.getOpenFileName(self, "打开扒谱项目", "", "扒谱项目 (*.bapu)")
+            if path:
+                self.open_project(Path(path))
+
+    def open_project(self, path: Path):
+        if self.busy() or not self.confirm_leave():
+            return
+        try:
+            self.set_project(load(path), False)
+            self.status.setText("项目已打开")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.show_error("无法打开项目", exc)
+
+    def set_project(self, project, dirty):
+        self.stop_audio()
+        self.project, self.dirty = project, dirty
+        self.bar = 0
+        self.seek.setValue(0)
+        self.refresh()
+        self.board.reveal(0)
+
+    def save_project(self, checked=False, *, save_as=False) -> bool:
+        if not self.project:
+            return False
+        path = self.project.path
+        if path is None or save_as:
+            name, _ = QFileDialog.getSaveFileName(self, "保存扒谱项目", self.project.title + ".bapu", "扒谱项目 (*.bapu)")
+            if not name:
+                return False
+            path = Path(name).with_suffix(".bapu")
+        try:
+            save(self.project, path)
+            self.dirty = False
+            self.status.setText(f"已保存 · {path.name}")
+            self.refresh()
+            return True
+        except (OSError, ValueError) as exc:
+            self.show_error("保存失败", exc)
+            return False
+
+    def start_analysis(self):
+        if not self.project or self.busy():
+            return
+        if self.score and QMessageBox.question(
+            self, "重新分析", "分析成功后将替换当前谱面。是否继续？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+
+        def analyze_when_ready():
+            if len(self.models) < len(MODELS):
+                self.model_dialog(analyze_when_ready)
+                return
+
+            def analyzed(result):
+                self.project.score = score_from_dict(result)
+                self.bar = 0
+                self.dirty = True
+                self.status.setText(f"已生成 {len(self.score.notes)} 个主旋律音符，待校对。")
+                self.refresh()
+                self.board.reveal(0)
+
+            self.launch("analyze", analyzed, audio=str(self.project.audio), weights=self.models)
+
+        self.scan_models(analyze_when_ready)
+
+    def make_blank(self):
+        if self.project and self.score is None and not self.busy():
+            self.project.score = Score()
+            self.dirty = True
+            self.refresh()
+
+    def seek_changed(self, value):
+        if self.project:
+            self.time.setText(f"{clock(value / 10)} / {clock(self.project.duration)}")
+
+    def play_recording(self, checked=False, *, bar_only=False):
+        if not self.project:
+            return
+        from bapu.audio import read_segment
+
+        try:
+            start, end = self.seek.value() / 10, None
+            if bar_only and self.score:
+                start = self.score.audio_time(self.bar * self.score.bar_ticks)
+                end = self.score.audio_time((self.bar + 1) * self.score.bar_ticks)
+            elif start >= self.project.duration:
+                self.seek.setValue(0)
+                start = 0
+            self.play(read_segment(self.project.audio, start, end),
+                      f"正在试听第 {self.bar + 1} 小节原音" if bar_only else "正在试听原音")
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.show_error("试听失败", exc)
+
+    def play_melody(self):
+        from bapu.audio import render_melody
+
+        if not self.score:
+            return
+        try:
+            self.play(render_melody(self.score, self.bar), f"正在试听第 {self.bar + 1} 小节简谱")
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.show_error("试听失败", exc)
+
+    def play(self, pcm, message):
+        import sounddevice as sd
+
+        samples, rate = pcm
+        if samples.size == 0:
+            raise ValueError("这段音频没有可播放的采样")
+        self.stop_audio()
+        try:
+            sd.play(samples, rate)
+        except sd.PortAudioError as exc:
+            raise RuntimeError(str(exc)) from exc
+        self.playing = True
+        self.stop_button.setEnabled(True)
+        self.status.setText(message)
+
+    def stop_audio(self):
+        if self.playing:
+            import sounddevice as sd
+
+            sd.stop()
+            self.playing = False
+            self.stop_button.setEnabled(False)
+            self.status.setText("已停止试听")
+
+    def set_verified(self, verified):
+        if self.score:
+            self.score.verified = verified
+            self.dirty = True
+            self.refresh()
+
+    def commit_edit(self, updated):
+        try:
+            updated.validate()
+        except ValueError as exc:
+            self.show_error("无法应用修改", exc)
+            return False
+        self.project.score = replace(updated, verified=False)
+        self.dirty = True
+        self.refresh()
+        return True
+
+    def edit_grid(self):
+        score = self.score
+        if not score:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("速度和小节设置")
+        form = QFormLayout(dialog)
+        tempo = decimal_spin(20, 400, score.bpm, 1)
+        numerator = QSpinBox()
+        numerator.setRange(2, 12)
+        numerator.setValue(score.numerator)
+        denominator = QComboBox()
+        denominator.addItems(["4", "8"])
+        denominator.setCurrentText(str(score.denominator))
+        offset = decimal_spin(-60, 60, score.offset_s, 0.05, 3)
+        offset.setSuffix(" 秒")
+        key = QComboBox()
+        key.addItems(KEY_NAMES)
+        key.setCurrentIndex(score.key_pc)
+        form.addRow("速度（四分音符 / 分）", tempo)
+        form.addRow("每小节拍数", numerator)
+        form.addRow("每拍音符", denominator)
+        form.addRow("第一小节原音起点", offset)
+        form.addRow("简谱主音", key)
+        form.addRow(label("手动修改节拍或起点后使用固定节拍。已写入的音符保留谱面拍位。", "quiet", True))
+        controls = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        controls.accepted.connect(dialog.accept)
+        controls.rejected.connect(dialog.reject)
+        form.addRow(controls)
+        if dialog.exec():
+            rhythm = (tempo.value(), numerator.value(), int(denominator.currentText()), offset.value())
+            updated = replace(score, key_pc=key.currentIndex())
+            if rhythm != (score.bpm, score.numerator, score.denominator, round(score.offset_s, 3)):
+                updated = replace(updated, bpm=rhythm[0], numerator=rhythm[1], denominator=rhythm[2],
+                                  offset_s=rhythm[3], anchors=[], timing_label="手动节拍")
+            if updated != score:
+                self.commit_edit(updated)
+                self.board.reveal(self.bar)
+
+    def edit_note(self, checked=False, *, add=False):
+        score = self.score
+        if not score:
+            return
+        selected = self.notes.selectedItems()
+        if not add and not selected:
+            return
+        existing = None if add else self.visible_notes[selected[0].row()]
+        dialog = QDialog(self)
+        dialog.setWindowTitle("添加音符" if add else "编辑音符")
+        form = QFormLayout(dialog)
+        pitch = QComboBox()
+        pitch.addItems([f"{PITCH_NAMES[note % 12]}{note // 12 - 1}  ·  MIDI {note}" for note in range(128)])
+        pitch.setCurrentIndex(existing.pitch if existing else 60)
+        bar_start = self.bar * score.bar_ticks
+        unit = GRID / score.beat_ticks
+        origin = (existing.start - bar_start) / score.beat_ticks + 1 if existing else 1
+        start = decimal_spin(min(1, origin), score.numerator + 1 - unit, origin, unit)
+        length = decimal_spin(unit, max(96, existing.length / score.beat_ticks if existing else 1),
+                              existing.length / score.beat_ticks if existing else 1, unit)
+        form.addRow("音高", pitch)
+        form.addRow("小节内起拍", start)
+        form.addRow("时值（拍）", length)
+        form.addRow(label(f"按 {unit:g} 拍对齐。延续音符的起拍以当前小节为参照。", "quiet", True))
+        controls = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        controls.accepted.connect(dialog.accept)
+        controls.rejected.connect(dialog.reject)
+        form.addRow(controls)
+        while dialog.exec():
+            first = bar_start + round((start.value() - 1) / unit) * GRID
+            duration = max(GRID, round(length.value() / unit) * GRID)
+            note = replace(existing or Note(60, 0, GRID), pitch=pitch.currentIndex(), start=first, length=duration, edited=True)
+            notes = [item for item in score.notes if item is not existing]
+            if self.commit_edit(replace(score, notes=sorted([*notes, note], key=lambda item: item.start))):
+                return
+
+    def delete_note(self):
+        rows = self.notes.selectedItems()
+        if self.score and rows:
+            note = self.visible_notes[rows[0].row()]
+            self.commit_edit(replace(self.score, notes=[item for item in self.score.notes if item is not note]))
+
+    def export(self, extension):
+        if not self.score or not self.score.notes:
+            return
+        formats = {"mid": "MIDI (*.mid)", "pdf": "简谱 PDF (*.pdf)"}
+        name, _ = QFileDialog.getSaveFileName(self, "导出乐谱", f"{self.project.title}.{extension}", formats[extension])
+        if not name:
+            return
+        path = Path(name)
+        if path.suffix.lower() != "." + extension:
+            path = Path(name + "." + extension)
+        try:
+            if extension == "mid":
+                atomic_write(path, lambda file: write_midi(self.score, file))
+            else:
+                write_pdf(self.score, self.project.title, self.score.bar_count(self.project.duration), path)
+            self.status.setText(f"已导出 · {path.name}")
+        except (OSError, ValueError) as exc:
+            self.show_error("导出失败", exc)
+
+    def dragEnterEvent(self, event):
+        urls = event.mimeData().urls()
+        if len(urls) == 1 and urls[0].isLocalFile() and Path(urls[0].toLocalFile()).suffix.lower() in (".mp3", ".bapu"):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        path = Path(event.mimeData().urls()[0].toLocalFile())
+        self.open_path(path)
+        event.acceptProposedAction()
+
+    def open_path(self, path):
+        if self.busy():
+            QTimer.singleShot(250, lambda: self.open_path(path))
+        elif path.suffix.lower() == ".bapu":
+            self.open_project(path)
+        elif path.suffix.lower() == ".mp3":
+            self.import_audio(path)
+
+    def closeEvent(self, event):
+        if self.confirm_leave():
+            self.stop_audio()
+            if self.process:
+                self.cancel_job()
+                if self.process:
+                    self.process.waitForFinished(3000)
+            event.accept()
+        else:
+            event.ignore()
+
+
+class Application(QApplication):
+    def __init__(self, argv):
+        super().__init__(argv)
+        self.window = None
+        self.pending_files = []
+
+    def event(self, event):
+        if event.type() == QEvent.Type.FileOpen:
+            path = Path(event.file())
+            if self.window is not None:
+                QTimer.singleShot(0, lambda: self.window.open_path(path))
+            else:
+                self.pending_files.append(path)
+            return True
+        return super().event(event)
+
+
+def main():
+    app = Application(sys.argv)
+    app.setApplicationName("扒谱 Bapu")
+    app.setApplicationVersion(__version__)
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLE)
+    app.window = Window()
+    app.window.show()
+    for path in [*app.pending_files, *map(Path, sys.argv[1:])]:
+        QTimer.singleShot(0, lambda path=path: app.window.open_path(path))
+    return app.exec()

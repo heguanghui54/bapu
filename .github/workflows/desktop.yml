@@ -1,0 +1,36 @@
+name: Desktop
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform: macOS-arm64
+          - os: windows-2025
+            platform: Windows-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked --python 3.11 --extra build
+      - run: uv run --locked python -m unittest discover -s tests -v
+        env:
+          QT_QPA_PLATFORM: offscreen
+      - run: uv run --locked --extra build python scripts/package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bapu-${{ matrix.platform }}
+          path: |
+            dist/Bapu-*-${{ matrix.platform }}.*
+          if-no-files-found: error

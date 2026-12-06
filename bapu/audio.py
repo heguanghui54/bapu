@@ -1,0 +1,75 @@
+"""MP3 decoding and playback from the unified score."""
+
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+from bapu.score import Score, TPQ
+
+
+class AudioError(ValueError):
+    pass
+
+
+def open_mp3(path: Path) -> sf.SoundFile:
+    if path.suffix.lower() != ".mp3":
+        raise AudioError("请选择扩展名为 .mp3 的音频")
+    if path.stat().st_size == 0:
+        raise AudioError("MP3 文件为空（0 字节）")
+    try:
+        stream = sf.SoundFile(path)
+    except sf.LibsndfileError as exc:
+        raise AudioError(f"MP3 无法解码，文件可能损坏或缺少音频帧（{exc.error_string}）") from exc
+    if stream.format not in ("MPEG", "MP3") or stream.frames < 1:
+        stream.close()
+        raise AudioError("文件没有可读的 MP3 音频帧")
+    return stream
+
+
+def probe(path: Path) -> float:
+    with open_mp3(path) as stream:
+        for samples in stream.blocks(blocksize=65536, dtype="float32"):
+            if samples.size and np.max(np.abs(samples)) >= 1e-4:
+                return stream.frames / stream.samplerate
+    raise AudioError("MP3 没有可分析的声音，录音为空白或几乎静音")
+
+
+def decode(path: Path) -> tuple[np.ndarray, int]:
+    with open_mp3(path) as stream:
+        rate = stream.samplerate
+        samples = stream.read(dtype="float32", always_2d=True)
+    if samples.size == 0 or np.max(np.abs(samples)) < 1e-4:
+        raise AudioError("MP3 没有可分析的声音，录音为空白或几乎静音")
+    return samples, rate
+
+
+def read_segment(path: Path, start_s: float, end_s: float | None) -> tuple[np.ndarray, int]:
+    with open_mp3(path) as stream:
+        rate = stream.samplerate
+        if start_s >= stream.frames / rate or (end_s is not None and end_s <= 0):
+            raise AudioError("这个小节位于原音范围之外")
+        start = max(0, round(start_s * rate))
+        end = min(stream.frames, round(end_s * rate)) if end_s is not None else stream.frames
+        stream.seek(start)
+        return stream.read(max(0, end - start), dtype="float32", always_2d=True), rate
+
+
+def render_melody(score: Score, bar: int, rate: int = 44100) -> tuple[np.ndarray, int]:
+    start = bar * score.bar_ticks
+    end = start + score.bar_ticks
+    tick_samples = rate * 60 / (score.bpm * TPQ)
+    audio = np.zeros(round(score.bar_ticks * tick_samples), dtype=np.float32)
+    for note in score.notes_in_bar(bar):
+        first = round((max(start, note.start) - start) * tick_samples)
+        last = round((min(end, note.end) - start) * tick_samples)
+        seconds = np.arange(last - first) / rate
+        phase = 2 * np.pi * 440 * 2 ** ((note.pitch - 69) / 12) * seconds
+        signal = (np.sin(phase) + 0.23 * np.sin(2 * phase)) * 0.24
+        ramp = min(round(rate * 0.008), len(signal) // 2)
+        if ramp:
+            envelope = np.linspace(0, 1, ramp)
+            signal[:ramp] *= envelope
+            signal[-ramp:] *= envelope[::-1]
+        audio[first:last] = signal
+    return audio, rate

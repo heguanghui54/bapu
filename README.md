@@ -1,0 +1,36 @@
+# 扒谱 Bapu
+
+扒谱是一个独立运行的开源桌面软件。将 MP3 转成可试听、编辑和导出的主旋律简谱。原野 Music 与其他工具导出的标准 MP3 均可使用。
+
+## 使用
+
+1. 打开应用，拖入 MP3 或点击「导入 MP3」。可以直接播放原音。
+2. 点击「分析旋律与节拍」。打开「模型」可以查看已找到的权重、指定已有文件或目录，以及下载缺失文件。
+3. 选中小节，分别试听原音和简谱。可编辑音高、起拍和时值，也可以调整速度、拍号、小节起点和简谱主音。分析成功前保留当前结果。
+4. 保存 `.bapu` 项目，或导出 MIDI 和简谱 PDF。移动项目时，将旁边的 `.assets` 文件夹与项目放在一起。
+
+音频、项目和导出文件均保存在本机。自动谱面为待校对的主旋律草稿，混音可能出现漏音、错音或节奏偏差。
+
+## 共用本机模型
+
+安装包提供分析运行时。首次分析前，准备以下两个独立权重。
+
+| 权重 | 文件 | 用途 | 下载大小 |
+| --- | --- | --- | --- |
+| Basic Pitch ICASSP 2022 | `nmp.onnx` | 音符候选 | 约 0.23 MB |
+| Beat This! final0 | `final0.ckpt` 或 `beat_this-final0.ckpt` | 拍点与小节首拍 | 约 81 MB |
+
+程序会检查本机 Basic Pitch 安装位置、PyTorch 检查点缓存、软件模型缓存和常见下载目录。自定义位置可在「模型」中添加，也可用 `BAPU_MODEL_DIRS` 配置目录，以系统路径分隔符分开。已有文件通过 SHA-256 校验后从原位置读取，只有缺失的模型才会下载。两个模型就绪后，导入、推理、编辑和导出均可离线完成。[模型来源、文件与校验值](bapu/models.json)
+
+## 从源码运行或打包
+
+需要 Python 3.11 或 3.12。Apple Silicon Mac 和 Windows x64 使用同一套应用源码。发布构建以 Python 3.11 为基准。
+
+```sh
+uv sync --locked --python 3.11 --extra build
+uv run --locked python -m bapu
+uv run --locked python -m unittest discover -s tests -v
+uv run --locked --extra build python scripts/package.py
+```
+
+macOS 构建产出拖放安装的 DMG，Windows 构建产出解压即用的 ZIP。工程测试与构建可在 GitHub Actions 运行。源码许可为 [Apache-2.0](LICENSE)，依赖和模型各有适用许可。[第三方组件](THIRD_PARTY.md) · [开发实施方案](实施方案.md)

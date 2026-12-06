@@ -1,0 +1,11 @@
+Bapu
+Copyright 2026 Bapu contributors
+
+Optional, separately downloaded model weights:
+- Basic Pitch ICASSP 2022, Copyright 2022 Spotify AB, Apache-2.0.
+  https://github.com/spotify/basic-pitch/blob/v0.4.0/LICENSE
+- Beat This!, Copyright (c) 2024 Institute of Computational Perception,
+  JKU Linz, Austria, MIT.
+  https://github.com/CPJKU/beat_this/blob/v1.1.0/LICENSE
+
+Model files, sources, and SHA-256 checksums are listed in bapu/models.json.
