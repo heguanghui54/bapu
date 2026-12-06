@@ -222,7 +222,7 @@ def infer_key(notes: list[Note]) -> int:
     return max(range(12), key=lambda key: sum(weights[(key + step) % 12] * weight for step, weight in enumerate(major)))
 
 
-def write_midi(score: Score, file) -> None:
+def write_midi(score: Score, file, *, program: int = 0) -> None:
     import mido
 
     score.validate()
@@ -231,7 +231,7 @@ def write_midi(score: Score, file) -> None:
     midi.tracks.append(track)
     track.append(mido.MetaMessage("time_signature", numerator=score.numerator, denominator=score.denominator))
     track.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(score.bpm)))
-    track.append(mido.Message("program_change", program=0))
+    track.append(mido.Message("program_change", program=program))
     last = 0
     for note in score.notes:
         track.append(mido.Message("note_on", note=note.pitch, velocity=80, time=note.start - last))

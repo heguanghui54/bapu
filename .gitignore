@@ -1,6 +1,8 @@
 .DS_Store
 __pycache__/
 *.py[cod]
+*.so
+*.pyd
 .venv/
 .uv-cache/
 .local-tools/

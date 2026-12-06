@@ -6,7 +6,7 @@ import numpy as np
 import soundfile as sf
 from PySide6.QtWidgets import QApplication
 
-from bapu.audio import AudioError, decode, probe, read_segment, render_melody
+from bapu.audio import AudioError, RELEASE_SECONDS, decode, probe, read_segment, render_melody
 from bapu.notation import symbols, write_pdf
 from bapu.score import Note, Score, TPQ
 
@@ -52,9 +52,20 @@ class MediaTests(unittest.TestCase):
         full, rate = render_melody(score)
         first_bar, _ = render_melody(score, 0)
         tail, _ = render_melody(score, start_s=4)
-        self.assertEqual(len(full), round(score.playback_duration * rate))
+        self.assertEqual(len(full), round((score.playback_duration + RELEASE_SECONDS) * rate))
         self.assertEqual(len(first_bar), 2 * rate)
-        self.assertEqual(len(tail), rate // 2)
+        self.assertEqual(len(tail), round((0.5 + RELEASE_SECONDS) * rate))
         np.testing.assert_array_equal(first_bar, full[:2 * rate])
         np.testing.assert_array_equal(tail, full[4 * rate:])
         self.assertTrue(np.any(tail))
+
+    def test_acoustic_guitar_and_piano_have_distinct_sampled_playback(self):
+        score = Score(notes=[Note(60, 0, TPQ)])
+        piano, rate = render_melody(score, program=0)
+        guitar, _ = render_melody(score, program=24)
+        for audio in (piano, guitar):
+            self.assertEqual(audio.shape[1], 2)
+            self.assertTrue(np.isfinite(audio).all())
+            self.assertGreater(float(np.max(np.abs(audio[:rate // 2]))), 0.01)
+            self.assertTrue(np.any(audio[rate // 2:]))
+        self.assertGreater(float(np.max(np.abs(piano - guitar))), 0.01)

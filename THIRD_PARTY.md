@@ -11,6 +11,8 @@
 | Beat This! / PyTorch / TorchAudio | 拍点与小节首拍 | MIT / BSD-3-Clause / BSD-2-Clause · [Beat This!](https://github.com/CPJKU/beat_this/tree/v1.1.0) · [PyTorch](https://github.com/pytorch/pytorch/tree/v2.8.0) · [TorchAudio](https://github.com/pytorch/audio/tree/v2.8.0) |
 | Demucs 4.0.1 | 六轨分离 | MIT · [Demucs](https://github.com/facebookresearch/demucs/tree/v4.0.1) |
 | Music Source Separation Training | MelBandRoFormer 模型定义及注意力实现 | MIT · [内附许可](licenses/MUSIC-SOURCE-SEPARATION-TRAINING-MIT.txt) · [固定版本](https://github.com/ZFTurbo/Music-Source-Separation-Training/tree/84b1eac0887756b4f1a9d7a1ff49105939749ed2/models/bs_roformer) |
+| TinySoundFont | 采样音色合成 | MIT · [内附许可](licenses/TINY-SOUNDFONT-MIT.txt) · [固定版本](https://github.com/schellingb/TinySoundFont/tree/a3621a19c6504885cd9583e6e26c35bc954fc8ec) |
+| GeneralUser GS 2.0.3 by S. Christian Collins | 内置乐器采样库 | [内附许可](licenses/GENERALUSER-GS.txt) · [固定版本](https://github.com/mrbumpy409/GeneralUser-GS/tree/97049183643d5fc5a9322a69c5b09efb667c6c3a) |
 | NumPy / Mido / soxr | 数值运算、MIDI 与重采样 | [NumPy](https://github.com/numpy/numpy) · [Mido](https://github.com/mido/mido) · [python-soxr](https://github.com/dofuuz/python-soxr) · [libsoxr](https://sourceforge.net/projects/soxr/) |
 | CPython / PyInstaller | 打包运行时 | [Python 许可证](https://docs.python.org/3/license.html) · [PyInstaller 许可证及例外](https://pyinstaller.org/en/stable/license.html) |
 

@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from bapu import __version__
+from bapu.audio import INSTRUMENTS, RELEASE_SECONDS
 from bapu.models import ANALYSIS_MODELS, SEPARATION_MODELS, cache_dir, selected_models
 from bapu.notation import KEY_NAMES, PITCH_NAMES, ScoreBoard, write_pdf
 from bapu.project import MIX, TRACK_LABELS, Project, Track, atomic_write, load, save, score_from_dict
@@ -186,6 +187,15 @@ class Window(QMainWindow):
         play_row.addWidget(self.full_play)
         self.full_melody = button("播放全曲简谱", self.play_melody)
         play_row.addWidget(self.full_melody)
+        self.instrument = QComboBox()
+        self.instrument.setAccessibleName("简谱演奏乐器")
+        self.instrument.setToolTip("选择简谱演奏音色")
+        for program, name in INSTRUMENTS.items():
+            self.instrument.addItem(name, program)
+        index = self.instrument.findData(self.settings.value("instrument", 0, type=int))
+        self.instrument.setCurrentIndex(max(index, 0))
+        self.instrument.currentIndexChanged.connect(self.change_instrument)
+        play_row.addWidget(self.instrument)
         self.seek = QSlider(Qt.Orientation.Horizontal)
         self.seek.setAccessibleName("全曲播放位置")
         self.seek.valueChanged.connect(self.seek_changed)
@@ -769,8 +779,8 @@ class Window(QMainWindow):
             self.refresh()
 
     def playback_duration(self) -> float:
-        if self.playback_source == "简谱" and self.score:
-            return self.score.playback_duration
+        if self.playback_source == "简谱" and self.score and self.score.notes:
+            return self.score.playback_duration + RELEASE_SECONDS
         return self.project.duration if self.project else 0
 
     def update_timeline(self):
@@ -826,13 +836,22 @@ class Window(QMainWindow):
         if not self.score or not self.score.notes:
             return
         try:
+            program = self.instrument.currentData()
+            name = INSTRUMENTS[program]
             if bar_only:
-                self.play(render_melody(self.score, self.bar), f"正在试听第 {self.bar + 1} 小节简谱")
+                self.play(render_melody(self.score, self.bar, program=program),
+                          f"正在试听第 {self.bar + 1} 小节 · {name}")
             else:
                 start = self.full_start("简谱")
-                self.play(render_melody(self.score, start_s=start), "正在播放全曲简谱", start=start)
+                self.play(render_melody(self.score, start_s=start, program=program),
+                          f"正在播放全曲简谱 · {name}", start=start)
         except (OSError, ValueError, RuntimeError) as exc:
             self.show_error("试听失败", exc)
+
+    def change_instrument(self, _index):
+        self.settings.setValue("instrument", self.instrument.currentData())
+        if self.full_playback is not None and self.playback_source == "简谱":
+            self.play_melody()
 
     def play(self, pcm, message, *, start=None):
         import sounddevice as sd
@@ -974,7 +993,7 @@ class Window(QMainWindow):
             path = Path(name + "." + extension)
         try:
             if extension == "mid":
-                atomic_write(path, lambda file: write_midi(self.score, file))
+                atomic_write(path, lambda file: write_midi(self.score, file, program=self.instrument.currentData()))
             else:
                 write_pdf(self.score, title, self.score.bar_count(self.project.duration), path)
             self.status.setText(f"已导出 · {path.name}")
