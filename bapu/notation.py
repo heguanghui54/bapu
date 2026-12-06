@@ -277,9 +277,10 @@ def draw_measure(painter: QPainter, rect: QRectF, score: Score, bar: int, select
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.translate(rect.left(), rect.top())
-    extra = HARMONY_HEIGHT if harmony else 0
-    lyric_extra = LYRIC_HEIGHT if lyrics is not None else 0
-    height = 102 + extra + lyric_extra + (TAB_HEIGHT if tab is not None else 0)
+    harmony_height = HARMONY_HEIGHT if harmony else 0
+    tablature_height = TAB_HEIGHT if tab is not None else 0
+    lyric_height = LYRIC_HEIGHT if lyrics is not None else 0
+    height = 102 + harmony_height + tablature_height + lyric_height
     painter.scale(rect.width() / 400, rect.height() / height)
     painter.setPen(QPen(ACCENT if play_tick is not None else QColor("#d5dfe9"), 1))
     background = QColor("#eaf0ff") if selected or play_tick is not None else QColor("#ffffff")
@@ -293,7 +294,7 @@ def draw_measure(painter: QPainter, rect: QRectF, score: Score, bar: int, select
         painter.drawText(QRectF(65, 5, 320, 18), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, key_name(key))
 
     beginning, width = 16, 368
-    center = 54 + extra
+    center = 54 + harmony_height + tablature_height
     events = symbols(score, bar)
     marks = {}
     for mark in lyrics or ():
@@ -322,6 +323,11 @@ def draw_measure(painter: QPainter, rect: QRectF, score: Score, bar: int, select
         index = min(len(ticks) - 2, bisect_right(ticks, tick) - 1)
         fraction = (tick - ticks[index]) / (ticks[index + 1] - ticks[index])
         return centers[index] + fraction * (centers[index + 1] - centers[index])
+
+    if harmony:
+        draw_chords(painter, measure_chords(harmony, score, bar), x_at)
+    if tab is not None:
+        draw_tablature(painter, tab, x_at, 24 + harmony_height, score.beat_ticks, background)
 
     for event in events:
         cell_width, left_center = columns[event.tick]
@@ -395,10 +401,6 @@ def draw_measure(painter: QPainter, rect: QRectF, score: Score, bar: int, select
             painter.drawLine(QPointF(x, center + (30 if continuation else 33)), QPointF(x, center + 37))
             painter.setPen(INK if continuation else MUTED)
         painter.drawText(QRectF(x - 100, center + 39, 200, 22), Qt.AlignmentFlag.AlignCenter, text)
-    if harmony:
-        draw_chords(painter, measure_chords(harmony, score, bar), x_at)
-    if tab is not None:
-        draw_tablature(painter, tab, x_at, 104 + extra + lyric_extra, score.beat_ticks, background)
     if play_tick is not None:
         painter.fillRect(QRectF(x_at(play_tick) - 4, height - 8, 8, 3), ACCENT)
     painter.restore()
