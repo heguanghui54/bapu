@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bapu"
-version = "0.3.6"
-description = "Offline MP3 melody transcription and numbered-notation editor"
+version = "0.3.7"
+description = "Offline audio transcription and numbered-notation editor"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 license = "Apache-2.0"
@@ -17,6 +17,7 @@ license-files = [
     "licenses/TINY-SOUNDFONT-MIT.txt",
 ]
 dependencies = [
+    "av==16.1.0",
     "beat-this==1.1.0",
     "beartype==0.22.9",
     "demucs==4.0.1",

@@ -1,4 +1,4 @@
-"""MP3 decoding and playback from the unified score."""
+"""Decode audio imports and play the unified score."""
 
 from functools import lru_cache
 from importlib.resources import files
@@ -24,6 +24,15 @@ INSTRUMENTS = {
 }
 RELEASE_SECONDS = 0.36
 GUITAR_PROGRAM = 25
+NATIVE_AUDIO_FORMATS = {
+    ".mp3": ("MPEG", "MP3"),
+    ".flac": ("FLAC",),
+    ".wav": ("WAV", "WAVEX", "RF64"),
+    ".wave": ("WAV", "WAVEX", "RF64"),
+}
+CONTAINER_SUFFIXES = (".mp4", ".m4a", ".aac", ".aiff", ".aif", ".ogg", ".opus", ".wma", ".mov")
+AUDIO_SUFFIXES = (*NATIVE_AUDIO_FORMATS, *CONTAINER_SUFFIXES)
+AUDIO_FILTER = "音频或视频文件 (" + " ".join("*" + suffix for suffix in AUDIO_SUFFIXES) + ")"
 
 
 class AudioError(ValueError):
@@ -32,9 +41,8 @@ class AudioError(ValueError):
 
 def open_audio(path: Path) -> sf.SoundFile:
     extension = path.suffix.lower()
-    formats = {".mp3": ("MPEG", "MP3"), ".flac": ("FLAC",)}
-    if extension not in formats:
-        raise AudioError("请选择 MP3 或项目里的 FLAC 音轨")
+    if extension not in NATIVE_AUDIO_FORMATS:
+        raise AudioError("项目音频必须是 MP3、FLAC 或 WAV")
     label = extension[1:].upper()
     if path.stat().st_size == 0:
         raise AudioError(f"{label} 文件为空（0 字节）")
@@ -42,20 +50,65 @@ def open_audio(path: Path) -> sf.SoundFile:
         stream = sf.SoundFile(path)
     except sf.LibsndfileError as exc:
         raise AudioError(f"{label} 无法解码，文件可能损坏或缺少音频帧（{exc.error_string}）") from exc
-    if stream.format not in formats[extension] or stream.frames < 1:
+    if stream.format not in NATIVE_AUDIO_FORMATS[extension] or stream.frames < 1:
         stream.close()
         raise AudioError(f"文件没有可读的 {label} 音频帧")
     return stream
 
 
 def probe(path: Path) -> float:
-    if path.suffix.lower() != ".mp3":
-        raise AudioError("请选择扩展名为 .mp3 的音频")
     with open_audio(path) as stream:
         for samples in stream.blocks(blocksize=65536, dtype="float32"):
             if samples.size and np.max(np.abs(samples)) >= 1e-4:
                 return stream.frames / stream.samplerate
-    raise AudioError("MP3 没有可分析的声音，录音为空白或几乎静音")
+    raise AudioError("音频没有可分析的声音，录音为空白或几乎静音")
+
+
+def extract_pcm(source: Path, output: Path) -> None:
+    import av
+
+    try:
+        with source.open("rb") as file, av.open(file, options={"protocol_whitelist": "file"}) as container:
+            stream = next(iter(container.streams.audio), None)
+            if stream is None:
+                raise AudioError("文件里没有音轨")
+            frames = iter(container.decode(stream))
+            first = next(frames, None)
+            if first is None:
+                raise AudioError("文件里没有可播放的音频采样")
+            rate = first.sample_rate
+            channels = min(2, len(first.layout.channels))
+            layout = "mono" if channels == 1 else "stereo"
+            resampler = av.AudioResampler(format="s32p", layout=layout, rate=rate)
+            with sf.SoundFile(output, "w", rate, channels, subtype="PCM_24") as wav:
+                for frame in resampler.resample(first):
+                    wav.write(frame.to_ndarray().T)
+                for decoded in frames:
+                    for frame in resampler.resample(decoded):
+                        wav.write(frame.to_ndarray().T)
+                for frame in resampler.resample(None):
+                    wav.write(frame.to_ndarray().T)
+    except av.FFmpegError as exc:
+        raise AudioError(f"无法解码音轨（{exc}）") from exc
+
+
+def prepare_import(source: Path, output: Path) -> dict:
+    extension = source.suffix.lower()
+    if extension not in AUDIO_SUFFIXES:
+        raise AudioError("此文件格式不支持导入")
+    if extension in NATIVE_AUDIO_FORMATS:
+        with open_audio(source) as stream:
+            if stream.channels <= 2:
+                return {"duration": probe(source), "converted": False}
+    extract_pcm(source, output)
+    return {"duration": probe(output), "converted": True}
+
+
+def write_analysis_wav(source: Path, output: Path) -> None:
+    with open_audio(source) as audio:
+        with sf.SoundFile(output, "w", audio.samplerate, audio.channels, subtype="PCM_24") as wav:
+            for block in audio.blocks(blocksize=65536, dtype="float32", always_2d=True):
+                wav.write(block)
 
 
 def decode(path: Path) -> tuple[np.ndarray, int]:

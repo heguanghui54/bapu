@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from bapu.audio import AudioError, decode
+from bapu.lyrics import Lyrics
 from bapu.models import ANALYSIS_MODELS, selected_models, valid
 from bapu.score import Candidate, Note, Score, infer_key, make_grid, quantize, select_melody
 
@@ -118,7 +119,8 @@ def pitch_continuity(audio: np.ndarray, pitch: int, seconds: np.ndarray) -> tupl
     return np.asarray(energy), np.asarray(coherence)
 
 
-def continuous_at(audio: np.ndarray, pitch: int, previous_end: float, next_start: float) -> bool:
+def continuous_at(audio: np.ndarray, pitch: int, previous_end: float, next_start: float, *,
+                  line_onset: bool = False) -> bool:
     if abs(next_start - previous_end) > 0.12:
         return False
     first, last = sorted((previous_end, next_start))
@@ -135,21 +137,26 @@ def continuous_at(audio: np.ndarray, pitch: int, previous_end: float, next_start
     if (reference < 1e-4 or np.median(periodicity[before]) < 0.70
             or np.median(periodicity[after]) < 0.70):
         return False
-    voiced = (periodicity >= 0.62) & (envelope >= 0.28 * reference)
+    pitch_floor, level_floor = (0.70, 0.4) if line_onset else (0.62, 0.28)
+    voiced = (periodicity >= pitch_floor) & (envelope >= level_floor * reference)
     in_bridge = voiced[bridge]
     if np.any(~in_bridge[:-1] & ~in_bridge[1:]) or np.mean(in_bridge) < 0.8:
         return False
     rises = envelope[1:] / np.maximum(envelope[:-1], 1e-5)
-    return not np.any((rises > 2.5) & bridge[1:])
+    return not np.any((rises > (2.05 if line_onset else 2.5)) & bridge[1:])
 
 
-def join_candidate_sustains(candidates: list[Candidate], audio: np.ndarray) -> list[Candidate]:
+def join_candidate_sustains(candidates: list[Candidate], audio: np.ndarray,
+                            lyrics: Lyrics | None = None) -> list[Candidate]:
     joined = []
     for candidate in candidates:
         if joined:
             previous = joined[-1]
-            if previous.pitch == candidate.pitch and continuous_at(audio, candidate.pitch, previous.end_s,
-                                                                    candidate.start_s):
+            first, last = previous.end_s, candidate.start_s
+            if (previous.pitch == candidate.pitch
+                    and not (lyrics and lyrics.word_near(first, last))
+                    and continuous_at(audio, candidate.pitch, first, last,
+                                      line_onset=bool(lyrics and lyrics.line_near(first, last)))):
                 previous_duration = previous.end_s - previous.start_s
                 candidate_duration = candidate.end_s - candidate.start_s
                 confidence = (previous_duration * previous.confidence + candidate_duration * candidate.confidence)
@@ -180,7 +187,8 @@ def join_sustained_notes(notes: list[Note], audio: np.ndarray) -> list[Note]:
     return joined
 
 
-def analyze(path: Path, weights: dict[str, str], report, *, rhythm_audio: Path | None = None) -> Score:
+def analyze(path: Path, weights: dict[str, str], report, *, rhythm_audio: Path | None = None,
+            lyrics: Lyrics | None = None) -> Score:
     for model in selected_models(ANALYSIS_MODELS):
         if not valid(Path(weights.get(model.id, "")), model):
             raise AudioError(f"{model.name} 缺失或校验失败 · {model.purpose} · {model.source}")
@@ -204,7 +212,9 @@ def analyze(path: Path, weights: dict[str, str], report, *, rhythm_audio: Path |
     report(92, "筛选主旋律并进行节奏量化")
     score = make_grid(beats.tolist(), downbeats.tolist())
     score.engine = "Basic Pitch ICASSP 2022 + Beat This! final0"
-    score.notes = quantize(score, join_candidate_sustains(select_melody(candidates), audio))
+    score.notes = quantize(score, join_candidate_sustains(select_melody(candidates), audio, lyrics))
+    if lyrics:
+        score.timing_label += " · 歌词时间轴辅助"
     score.key_pc = infer_key(score.notes)
     score.validate()
     return score

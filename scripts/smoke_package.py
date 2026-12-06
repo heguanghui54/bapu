@@ -6,6 +6,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+import av
 import numpy as np
 import soundfile as sf
 
@@ -37,13 +38,27 @@ def main():
 
         duration = job("probe", audio=str(audio))
         assert abs(duration - 8) < 0.1, duration
+        video_audio = root / "媒体音轨.mp4"
+        with av.open(str(video_audio), "w") as container:
+            stream = container.add_stream("aac", rate=rate)
+            stream.layout = "mono"
+            frame = av.AudioFrame.from_ndarray(pulse.astype(np.float32)[None, :], format="fltp", layout="mono")
+            frame.sample_rate = rate
+            frame.pts = 0
+            container.mux(stream.encode(frame))
+            container.mux(stream.encode(None))
+        imported = job("import", audio=str(video_audio))
+        assert imported["converted"] and 0.45 < imported["duration"] < 0.65, imported
+        assert sf.info(imported["path"]).format == "WAV"
 
         cache = cache_dir()
         cache.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=cache) as staging:
             weights = prepare_models([], cache, Path(staging), lambda *_: None, (*ANALYSIS_MODELS, "demucs"))
-        score = score_from_dict(job("analyze", audio=str(audio), weights=weights))
+        lyrics = {"lines": [{"start_s": 0, "end_s": 1, "text": "试听"}], "word_starts": [0, 0.5]}
+        score = score_from_dict(job("analyze", audio=str(audio), weights=weights, lyrics=lyrics, duration=duration))
         assert score.notes and any(note.pitch == 69 for note in score.notes), score
+        assert "歌词时间轴辅助" in score.timing_label
         assert not score.verified
         stems = job("separate", audio=str(audio), mode="six", weight=weights["demucs"])
         assert tuple(stems) == DEMUCS_TRACKS, stems

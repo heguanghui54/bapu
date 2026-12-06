@@ -9,6 +9,7 @@ from unittest.mock import patch
 from bapu import models
 from bapu.guitar import TUNING, finger_groups, guitar_voicing
 from bapu.harmony import read_tsv
+from bapu.lyrics import read_lyrics
 from bapu.project import MIX, Project, Track, load, save
 from bapu.score import Candidate, GRID, Note, Score, TPQ, make_grid, quantize, select_melody, write_midi
 
@@ -60,6 +61,26 @@ class ScoreTests(unittest.TestCase):
 
 
 class ProjectTests(unittest.TestCase):
+    def test_save_a_wave_project_with_subtitle_lyrics(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wav = root / "音乐.wave"
+            wav.write_bytes(b"original audio bytes")
+            subtitle = root / "字幕.srt"
+            subtitle.write_text("1\n00:00:00,500 --> 00:00:01,500\n第一句\n\n"
+                                "2\n00:00:01,700 --> 00:00:03,200\n第二句\n", encoding="utf-16")
+            lyrics = read_lyrics(subtitle, 3)
+            self.assertEqual(lyrics.text_at(1), "第一句")
+            self.assertEqual(lyrics.text_at(1.6), "")
+            self.assertEqual(lyrics.text_at(2), "第二句")
+            project = Project("歌词试听", wav, 3, lyrics=lyrics)
+            target = root / "song.bapu"
+            save(project, target)
+            reopened = load(target)
+            self.assertEqual(reopened, project)
+            self.assertEqual(reopened.audio.suffix, ".wav")
+            self.assertEqual(reopened.audio.read_bytes(), wav.read_bytes())
+
     def test_harmony_time_axis_survives_melody_edits_and_reopening(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

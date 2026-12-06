@@ -10,8 +10,12 @@ import sounddevice as sd
 from PySide6.QtWidgets import QApplication
 
 from bapu.analysis import MODEL_RATE, join_candidate_sustains, join_sustained_notes
-from bapu.audio import AudioError, RELEASE_SECONDS, decode, guitar_strokes, probe, read_segment, render_arrangement, render_melody
+from bapu.audio import (
+    AudioError, RELEASE_SECONDS, decode, guitar_strokes, prepare_import, probe, read_segment,
+    render_arrangement, render_melody,
+)
 from bapu.harmony import Change, Harmony
+from bapu.lyrics import read_lyrics
 from bapu.mixer import StemMixer
 from bapu.notation import ScoreBoard, measure_chords, symbols, write_pdf
 from bapu.score import Candidate, Note, Score, TPQ, quantize, write_midi
@@ -39,6 +43,43 @@ class MediaTests(unittest.TestCase):
             source.write_bytes(b"invalid mp3")
             with self.assertRaisesRegex(AudioError, "解码"):
                 probe(source)
+
+    def test_import_flac_wave_and_an_mp4_with_a_video_track(self):
+        import av
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rate = 44100
+            samples = (0.3 * np.sin(2 * np.pi * 330 * np.arange(rate) / rate)).astype(np.float32)
+            output = root / "decoded.wav"
+            for extension, audio_format in (("flac", "FLAC"), ("wave", "WAV")):
+                source = root / f"片段.{extension}"
+                sf.write(source, samples, rate, format=audio_format)
+                self.assertEqual(prepare_import(source, output), {"duration": 1.0, "converted": False})
+                self.assertFalse(output.exists())
+            source = root / "视频.mp4"
+            with av.open(str(source), "w") as container:
+                video = container.add_stream("mpeg4", rate=1)
+                video.width = video.height = 32
+                video.pix_fmt = "yuv420p"
+                audio = container.add_stream("aac", rate=rate)
+                audio.layout = "mono"
+                picture = av.VideoFrame.from_ndarray(np.zeros((32, 32, 3), np.uint8), format="rgb24")
+                tone = av.AudioFrame.from_ndarray(samples[None, :], format="fltp", layout="mono")
+                tone.sample_rate = rate
+                tone.pts = 0
+                container.mux(video.encode(picture))
+                container.mux(audio.encode(tone))
+                container.mux(video.encode(None))
+                container.mux(audio.encode(None))
+            result = prepare_import(source, output)
+            self.assertTrue(result["converted"])
+            with av.open(str(source)) as container:
+                decoded_frames = sum(frame.samples for frame in container.decode(audio=0))
+            self.assertAlmostEqual(result["duration"], decoded_frames / rate)
+            sound, decoded_rate = decode(output)
+            self.assertEqual(decoded_rate, rate)
+            self.assertGreater(np.max(np.abs(sound)), 0.1)
 
     def test_six_stems_switch_without_resetting_shared_audio_position(self):
         rate = 44100
@@ -173,6 +214,14 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(len(merged), 1)
         self.assertEqual((merged[0].start_s, merged[0].end_s), (left.start_s, right.end_s))
         self.assertEqual(len(quantize(Score(), merged)), 1)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lyrics.lrc"
+            path.write_text("[00:00.50]<00:00.50>长<00:01.06>音\n", encoding="utf-8")
+            lyrics = read_lyrics(path, 3)
+            self.assertEqual(lyrics.word_starts, [0.5, 1.06])
+            self.assertEqual(join_candidate_sustains(candidates, audio, lyrics), candidates)
+            path.write_text("[00:00.50]长音", encoding="utf-8")
+            self.assertEqual(join_candidate_sustains(candidates, audio, read_lyrics(path, 3)), merged)
         # A consonant can be loud enough to fill the gap in the volume envelope.
         first, last = round(0.985 * MODEL_RATE), round(1.055 * MODEL_RATE)
         audio[first:last] = np.random.default_rng(3).normal(0, 0.17, size=last - first)

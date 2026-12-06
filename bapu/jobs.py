@@ -40,8 +40,16 @@ def run_job(request_path: Path) -> int:
         if kind == "probe":
             from bapu.audio import probe
 
-            report(0, "正在读取 MP3")
+            report(0, "正在读取原始音频")
             result = probe(Path(request["audio"]))
+        elif kind == "import":
+            from bapu.audio import prepare_import
+
+            report(0, "正在读取文件并提取音轨")
+            output = request_path.parent / "original.wav"
+            result = prepare_import(Path(request["audio"]), output)
+            if result["converted"]:
+                result["path"] = str(output)
         elif kind in ("models", "download"):
             from bapu.models import find_models, prepare_models
 
@@ -60,11 +68,13 @@ def run_job(request_path: Path) -> int:
                               request_path.parent / "stems", report)
         elif kind == "analyze":
             from bapu.analysis import analyze
+            from bapu.lyrics import lyrics_from_dict
 
             report(0, "正在验证分析模型")
             rhythm = request.get("rhythm_audio")
+            lyrics = lyrics_from_dict(request["lyrics"], request["duration"]) if request.get("lyrics") else None
             result = asdict(analyze(Path(request["audio"]), request["weights"], report,
-                                    rhythm_audio=Path(rhythm) if rhythm else None))
+                                    rhythm_audio=Path(rhythm) if rhythm else None, lyrics=lyrics))
         else:
             raise ValueError(f"未知任务：{kind}")
         write_status({"progress": 100, "result": result})

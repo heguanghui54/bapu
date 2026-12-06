@@ -1,11 +1,12 @@
 # 第三方组件
 
-扒谱源码按 Apache-2.0 发布。桌面包动态链接 Qt/PySide6 和 libsndfile。可使用此仓库源码、锁定依赖及打包脚本重建，并替换相应共享库。各第三方组件仍按其上游许可证提供。构建产物的 `Licenses` 目录记录构建环境包版本、上游许可证文本和实际文件校验值。
+扒谱源码按 Apache-2.0 发布。桌面包动态链接 Qt/PySide6、libsndfile 和 FFmpeg 共享库。可使用此仓库源码、锁定依赖及打包脚本重建，并替换相应共享库。各第三方组件仍按其上游许可证提供。构建产物的 `Licenses` 目录记录构建环境包版本、上游许可证文本和实际文件校验值。
 
 | 组件 | 用途 | 条款与源码 |
 | --- | --- | --- |
 | Qt / PySide6 Essentials / Shiboken（macOS 6.12.1、Windows 6.8.3） | 桌面界面与 PDF | LGPL-3.0 或上游提供的其他选项。[Qt 6.12.1 源码](https://download.qt.io/archive/qt/6.12/6.12.1/single/) · [Qt 6.8.3 源码](https://download.qt.io/archive/qt/6.8/6.8.3/single/) · [PySide6 6.12.1 源码](https://code.qt.io/cgit/pyside/pyside-setup.git/tree/?h=v6.12.1) · [PySide6 6.8.3 源码](https://code.qt.io/cgit/pyside/pyside-setup.git/tree/?h=v6.8.3) · [LGPLv3](https://doc.qt.io/qt-6/lgpl.html) |
-| SoundFile 0.13.1 / libsndfile 1.2.2 | MP3 解码 | SoundFile 为 BSD-3-Clause。其桌面轮子包含 LGPL-2.1-or-later 共享库。[SoundFile](https://github.com/bastibe/python-soundfile/tree/0.13.1) · [libsndfile 1.2.2 源码](https://github.com/libsndfile/libsndfile/tree/1.2.2) |
+| SoundFile 0.13.1 / libsndfile 1.2.2 | MP3、FLAC 与 WAV 解码 | SoundFile 为 BSD-3-Clause。其桌面轮子包含 LGPL-2.1-or-later 共享库。[SoundFile](https://github.com/bastibe/python-soundfile/tree/0.13.1) · [libsndfile 1.2.2 源码](https://github.com/libsndfile/libsndfile/tree/1.2.2) |
+| PyAV 16.1.0 / FFmpeg | 从 MP4、M4A 等文件提取音轨 | PyAV 按 BSD-3-Clause 发布，所用 FFmpeg 共享库及依赖依照各自的上游许可证提供。[PyAV 16.1.0 源码及构建配置](https://github.com/PyAV-Org/PyAV/tree/v16.1.0) · [FFmpeg 源码](https://github.com/FFmpeg/FFmpeg) · [FFmpeg 许可选项](https://ffmpeg.org/legal.html) |
 | sounddevice 0.5.5 / PortAudio | 音频输出 | MIT · [sounddevice](https://github.com/spatialaudio/python-sounddevice) · [PortAudio](https://github.com/PortAudio/portaudio) |
 | ONNX Runtime | 加载 Basic Pitch ONNX 权重 | MIT · [ONNX Runtime](https://github.com/microsoft/onnxruntime/tree/v1.22.1) |
 | Beat This! / PyTorch / TorchAudio | 拍点与小节首拍 | MIT / BSD-3-Clause / BSD-2-Clause · [Beat This!](https://github.com/CPJKU/beat_this/tree/v1.1.0) · [PyTorch](https://github.com/pytorch/pytorch/tree/v2.8.0) · [TorchAudio](https://github.com/pytorch/audio/tree/v2.8.0) |

@@ -1,8 +1,8 @@
-"""Desktop workflow for importing, listening, correcting, and exporting MP3 scores."""
+"""Desktop workflow for importing, listening, correcting, and exporting scores."""
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -21,8 +21,9 @@ from PySide6.QtWidgets import (
 )
 
 from bapu import __version__
-from bapu.audio import INSTRUMENTS, RELEASE_SECONDS
+from bapu.audio import AUDIO_FILTER, AUDIO_SUFFIXES, INSTRUMENTS, RELEASE_SECONDS
 from bapu.harmony import key_name, read_tsv
+from bapu.lyrics import read_lyrics
 from bapu.models import ANALYSIS_MODELS, HARMONY_MODELS, SEPARATION_MODELS, cache_dir, selected_models
 from bapu.notation import KEY_NAMES, PITCH_NAMES, ScoreBoard, write_pdf
 from bapu.project import MIX, TRACK_LABELS, Project, Track, atomic_write, load, save, score_from_dict
@@ -105,6 +106,7 @@ class Window(QMainWindow):
         self.process: QProcess | None = None
         self.temporary: TemporaryDirectory | None = None
         self.track_workspace: TemporaryDirectory | None = None
+        self.source_workspace: TemporaryDirectory | None = None
         self.job_kind = ""
         self.job_done = None
         self.cancelled = False
@@ -142,7 +144,7 @@ class Window(QMainWindow):
         header.setSpacing(8)
         header.addWidget(label("扒谱", "brand"))
         header.addStretch()
-        self.import_button = button("导入 MP3", self.choose_audio)
+        self.import_button = button("导入音频", self.choose_audio)
         self.open_button = button("打开项目", self.choose_project)
         self.save_button = button("保存项目", self.save_project)
         self.export_button = QPushButton("导出")
@@ -163,10 +165,10 @@ class Window(QMainWindow):
         empty_layout.setContentsMargins(36, 24, 36, 24)
         empty_layout.addStretch()
         empty_layout.addWidget(label("导入一首歌", "title"), alignment=Qt.AlignmentFlag.AlignHCenter)
-        empty_layout.addWidget(label("拖入 MP3，或选择一个文件开始扒谱。", "quiet"),
+        empty_layout.addWidget(label("拖入 MP3、FLAC、WAV 或 MP4，或选择文件开始扒谱。", "quiet"),
                                alignment=Qt.AlignmentFlag.AlignHCenter)
         empty_layout.addSpacing(12)
-        empty_layout.addWidget(button("选择 MP3", self.choose_audio, True), alignment=Qt.AlignmentFlag.AlignHCenter)
+        empty_layout.addWidget(button("选择音频", self.choose_audio, True), alignment=Qt.AlignmentFlag.AlignHCenter)
         empty_layout.addStretch()
         self.content.addWidget(empty)
 
@@ -189,6 +191,12 @@ class Window(QMainWindow):
         harmony_menu.addAction("导入 SheetSage2 和弦时间轴…", self.import_harmony)
         self.harmony_button.setMenu(harmony_menu)
         title_row.addWidget(self.harmony_button)
+        self.lyrics_button = QPushButton("歌词")
+        lyrics_menu = QMenu(self.lyrics_button)
+        lyrics_menu.addAction("导入歌词时间轴…", self.import_lyrics)
+        self.remove_lyrics_action = lyrics_menu.addAction("移除歌词时间轴", self.remove_lyrics)
+        self.lyrics_button.setMenu(lyrics_menu)
+        title_row.addWidget(self.lyrics_button)
         editor_layout.addLayout(title_row)
 
         play_row = QHBoxLayout()
@@ -247,6 +255,8 @@ class Window(QMainWindow):
         stem_scroll.setWidget(stem_list)
         stem_row.addWidget(stem_scroll, 1)
         editor_layout.addWidget(self.stem_controls)
+        self.lyric_line = label("", "quiet", True)
+        editor_layout.addWidget(self.lyric_line)
 
         self.empty_score = QFrame(objectName="empty")
         no_score = QVBoxLayout(self.empty_score)
@@ -348,7 +358,7 @@ class Window(QMainWindow):
 
         file_menu = self.menuBar().addMenu("文件")
         for title, callback, shortcut in (
-            ("导入 MP3…", self.choose_audio, QKeySequence.StandardKey.New),
+            ("导入音频…", self.choose_audio, QKeySequence.StandardKey.New),
             ("打开项目…", self.choose_project, QKeySequence.StandardKey.Open),
             ("保存项目", self.save_project, QKeySequence.StandardKey.Save),
             ("另存项目…", lambda: self.save_project(save_as=True), QKeySequence.StandardKey.SaveAs),
@@ -372,6 +382,8 @@ class Window(QMainWindow):
         self.separate_button.setEnabled(bool(self.project) and not self.busy())
         self.analyze_button.setEnabled(bool(self.project) and not self.busy())
         self.harmony_button.setEnabled(bool(self.project) and not self.busy())
+        self.lyrics_button.setEnabled(bool(self.project) and not self.busy())
+        self.remove_lyrics_action.setEnabled(bool(self.project and self.project.lyrics))
         self.tracks.setEnabled(not self.busy())
         editing = self.job_kind not in ("analyze", "separate") or not self.busy()
         self.notes.setEnabled(editing)
@@ -687,7 +699,7 @@ class Window(QMainWindow):
 
     def choose_audio(self):
         if not self.busy():
-            path, _ = QFileDialog.getOpenFileName(self, "导入 MP3", "", "MP3 音频 (*.mp3)")
+            path, _ = QFileDialog.getOpenFileName(self, "导入音频", "", AUDIO_FILTER)
             if path:
                 self.import_audio(Path(path))
 
@@ -695,11 +707,18 @@ class Window(QMainWindow):
         if self.busy() or not self.confirm_leave():
             return
 
-        def imported(duration):
-            self.set_project(Project(path.stem, path.resolve(), duration), True)
-            self.status.setText("MP3 已导入")
+        def imported(result):
+            source = path.resolve()
+            workspace = None
+            if result["converted"]:
+                workspace = TemporaryDirectory(prefix=".bapu-source-")
+                source = Path(workspace.name) / "original.wav"
+                shutil.move(result["path"], source)
+            self.set_project(Project(path.stem, source, result["duration"]), True)
+            self.source_workspace = workspace
+            self.status.setText("音轨已提取并导入" if workspace else "音频已导入")
 
-        self.launch("probe", imported, audio=str(path))
+        self.launch("import", imported, audio=str(path))
 
     def choose_project(self):
         if not self.busy():
@@ -719,6 +738,7 @@ class Window(QMainWindow):
     def set_project(self, project, dirty):
         self.stop_audio()
         self.clear_track_workspace()
+        self.clear_source_workspace()
         self.project, self.dirty = project, dirty
         self.choose_stems(set(self.stem_choices))
         self.bar = 0
@@ -753,6 +773,11 @@ class Window(QMainWindow):
         if self.track_workspace:
             self.track_workspace.cleanup()
             self.track_workspace = None
+
+    def clear_source_workspace(self):
+        if self.source_workspace:
+            self.source_workspace.cleanup()
+            self.source_workspace = None
 
     def start_separation(self):
         if self.project and not self.busy():
@@ -862,7 +887,9 @@ class Window(QMainWindow):
                 self.board.reveal(0)
 
             rhythm = None if self.project.active_track == MIX else str(self.project.audio)
-            self.launch("analyze", analyzed, audio=str(self.project.active_audio), weights=self.models, rhythm_audio=rhythm)
+            lyrics = asdict(self.project.lyrics) if self.project.lyrics else None
+            self.launch("analyze", analyzed, audio=str(self.project.active_audio), weights=self.models,
+                        rhythm_audio=rhythm, lyrics=lyrics, duration=self.project.duration)
 
         self.scan_models(analyze_when_ready)
 
@@ -871,6 +898,30 @@ class Window(QMainWindow):
             self.project.active_score = Score()
             self.dirty = True
             self.refresh()
+
+    def import_lyrics(self):
+        if not self.project or self.busy():
+            return
+        filename, _ = QFileDialog.getOpenFileName(self, "导入歌词时间轴", "", "歌词时间轴 (*.lrc *.srt *.vtt)")
+        if not filename:
+            return
+        try:
+            lyrics = read_lyrics(Path(filename), self.project.duration)
+        except (OSError, ValueError) as exc:
+            self.show_error("无法导入歌词时间轴", exc)
+            return
+        self.project.lyrics = lyrics
+        self.dirty = True
+        self.refresh()
+        granularity = "含逐字时间" if lyrics.word_starts else "逐行时间"
+        self.status.setText(f"已导入 {len(lyrics.lines)} 行歌词 · {granularity}")
+
+    def remove_lyrics(self):
+        if self.project and not self.busy() and self.project.lyrics:
+            self.project.lyrics = None
+            self.dirty = True
+            self.refresh()
+            self.status.setText("已移除歌词时间轴")
 
     def import_harmony(self):
         if not self.project or self.busy():
@@ -909,15 +960,25 @@ class Window(QMainWindow):
             if not set(HARMONY_MODELS) <= self.models.keys():
                 self.model_dialog(run_when_ready, model_ids=HARMONY_MODELS)
                 return
+            audio = self.project.audio
             try:
                 self.temporary = TemporaryDirectory(prefix=".bapu-harmony-")
-            except OSError as exc:
+                target = Path(self.temporary.name)
+                if audio.suffix.lower() == ".flac":
+                    from bapu.audio import write_analysis_wav
+
+                    converted = target / "harmony-input.wav"
+                    write_analysis_wav(audio, converted)
+                    audio = converted
+            except (OSError, ValueError, RuntimeError) as exc:
+                if self.temporary:
+                    self.temporary.cleanup()
+                    self.temporary = None
                 self.show_error("无法启动和弦识别", exc)
                 return
-            target = Path(self.temporary.name)
             self.begin_job(QProcess(self), "harmony", self.attach_harmony, runner, [
                 "--model", self.models["sheetsage"], "--mert", self.models["mert"],
-                "--audio", str(self.project.audio), "--out", str(target / "score.abc"),
+                "--audio", str(audio), "--out", str(target / "score.abc"),
                 "--harmony-tsv", str(target / "harmony.tsv"),
             ])
 
@@ -937,6 +998,13 @@ class Window(QMainWindow):
 
     def seek_changed(self, value):
         self.time.setText(f"{self.playback_source} {clock(value / 10)} / {clock(self.playback_duration())}")
+        lyrics = self.project.lyrics if self.project else None
+        self.lyric_line.setVisible(bool(lyrics))
+        if lyrics:
+            seconds = value / 10
+            if self.playback_source == "简谱" and self.score:
+                seconds = self.score.audio_time(round(seconds * self.score.bpm * TPQ / 60))
+            self.lyric_line.setText(lyrics.text_at(seconds) or "歌词时间轴")
 
     def seek_playback(self):
         if self.full_playback is None and self.stem_mixer is None:
@@ -1252,7 +1320,8 @@ class Window(QMainWindow):
 
     def dragEnterEvent(self, event):
         urls = event.mimeData().urls()
-        if len(urls) == 1 and urls[0].isLocalFile() and Path(urls[0].toLocalFile()).suffix.lower() in (".mp3", ".bapu"):
+        if (len(urls) == 1 and urls[0].isLocalFile()
+                and Path(urls[0].toLocalFile()).suffix.lower() in (*AUDIO_SUFFIXES, ".bapu")):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
@@ -1265,7 +1334,7 @@ class Window(QMainWindow):
             QTimer.singleShot(250, lambda: self.open_path(path))
         elif path.suffix.lower() == ".bapu":
             self.open_project(path)
-        elif path.suffix.lower() == ".mp3":
+        elif path.suffix.lower() in AUDIO_SUFFIXES:
             self.import_audio(path)
 
     def closeEvent(self, event):
@@ -1276,6 +1345,7 @@ class Window(QMainWindow):
                 if self.process:
                     self.process.waitForFinished(3000)
             self.clear_track_workspace()
+            self.clear_source_workspace()
             event.accept()
         else:
             event.ignore()
